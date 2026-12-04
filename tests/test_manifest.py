@@ -6,6 +6,7 @@ from urllib.parse import unquote, urlparse
 
 import pytest
 import yaml
+from packaging.specifiers import SpecifierSet
 from packaging.version import Version
 
 MANIFEST_DISTRIBUTION = "hermes-microsoft365-plugin"
@@ -66,6 +67,25 @@ def test_manifest_is_standalone_complete_and_secret_safe():
     }]
     assert "client_secret" not in manifest["config_schema"]
     assert manifest["python_dependencies"][0] == "msgraph-sdk==1.64.0"
+
+
+def test_manifest_accepts_hermes_0236_and_keeps_version_bounds():
+    manifest = yaml.safe_load(Path("microsoft365/plugin.yaml").read_text(encoding="utf-8"))
+    supported = SpecifierSet(manifest["requires_hermes"])
+
+    assert Version("0.21.3") in supported
+    assert Version("0.23.6") in supported
+    assert Version("0.23.6+2093.gaebf6b4.dirty") in supported
+    assert Version("0.21.2") not in supported
+    assert Version("0.24.0") not in supported
+
+
+def test_package_accepts_the_host_python_314():
+    project = tomllib.loads(Path("pyproject.toml").read_text(encoding="utf-8"))["project"]
+    supported = SpecifierSet(project["requires-python"])
+
+    assert Version("3.14.9") in supported
+    assert Version("3.15.0") not in supported
 
 
 def test_manifest_tools_match_registration_without_capability_configuration():

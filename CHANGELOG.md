@@ -4,6 +4,10 @@ All notable changes to this project are documented here.
 
 ## [Unreleased]
 
+### Compatibility
+
+- Allow Hermes 0.23.6 (including local builds) and Python 3.14. Hermes 0.24 and Python 3.15 remain outside the declared range.
+
 ### Added
 
 - **Bounded-streaming small-file download.** `onedrive.download_files`/`sharepoint.download_files`

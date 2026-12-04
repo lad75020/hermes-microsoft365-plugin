@@ -6,6 +6,26 @@ One opt-in native Hermes plugin for Outlook, SharePoint, OneDrive, Calendar, Tea
 
 ![Sanitized architecture](microsoft365/assets/architecture.svg)
 
+## Install from source
+
+This checkout supports Hermes `>=0.21.3,<0.24` and Python `>=3.11,<3.15`,
+including Hermes 0.23.6's Python 3.14 runtime. The Marketplace uses a separate
+reviewed commit and compatibility range. Until the catalog is repinned, install
+from an updated Git checkout or fork instead of using the Marketplace entry.
+
+From a checkout whose current **commit** contains the fix:
+
+```bash
+hermes plugins install "file://$PWD#microsoft365" --yes-deps --enable
+hermes plugins config microsoft365
+```
+
+The installer clones the commit, not uncommitted changes. The `#microsoft365`
+suffix selects the directory containing `plugin.yaml`. Use `--no-enable` instead
+to leave the plugin disabled, then enable it explicitly when ready. Configure
+Entra IDs and only the capabilities you need; leave the secret unset if using
+delegated authentication. Follow any gateway restart instruction from Hermes.
+
 ## Install for development
 
 ```bash
@@ -14,7 +34,6 @@ hermes plugins validate microsoft365
 hermes plugins doctor microsoft365 --ci
 ```
 
-A directory install is also supported: install this repository with `hermes plugins install <repo> --no-enable`, then explicitly enable `microsoft365`. `kind: standalone` keeps the plugin opt-in; installing it does not enable it.
 
 ## Configuration
 

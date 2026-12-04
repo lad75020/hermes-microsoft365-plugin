@@ -55,13 +55,13 @@ def _plugin_service_tool(settings_config: dict, service: str):
     return tool["handler"], tool
 
 
-def _dispatch_through_host(name: str, handler, args: dict):
+def _dispatch_through_host(name: str, handler, args: dict, *, schema: dict | None = None):
     """Register a handler on the live host registry, dispatch it, and clean up."""
     registry = _host_registry()
     registry.register(
         name,
         toolset="microsoft365",
-        schema={
+        schema=schema if schema is not None else {
             "name": name,
             "description": "probe",
             "parameters": {"type": "object", "properties": {}, "additionalProperties": False},
@@ -128,7 +128,7 @@ def test_a_successful_service_call_reaches_the_host_as_a_string(monkeypatch):
 
     monkeypatch.setitem(registration.HANDLER_TABLE, "outlook.search", handler)
 
-    plugin_handler, _tool = _plugin_service_tool(
+    plugin_handler, tool = _plugin_service_tool(
         {
             "tenant_id": "tenant",
             "client_id": "client",
@@ -142,6 +142,7 @@ def test_a_successful_service_call_reaches_the_host_as_a_string(monkeypatch):
         "microsoft365_outlook_probe",
         plugin_handler,
         {"action": "search", "user_id": "user@example.com"},
+        schema={**tool["schema"], "name": "microsoft365_outlook_probe"},
     )
 
     assert isinstance(result, str), (

@@ -14,9 +14,12 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        # The project declares >=3.11,<3.14. Keep this matrix to supported,
-        # secret-free environments; Hermes is not tested on macOS here.
+        # Keep the older host contract on the existing Python lanes. Exercise
+        # the 0.23.6 host with the Python minor shipped by its managed runtime.
         python-version: ["3.11", "3.12", "3.13"]
+        include:
+          - python-version: "3.14"
+            hermes-ref: a6d60eda2aa6d0bf59189a79647ca8e35600a141 # v0.23.6; pragma: allowlist secret
     steps:
       - name: Check out source
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
@@ -26,7 +29,8 @@ jobs:
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           repository: NousResearch/hermes-agent
-          ref: 948e9706618220839a20c33c2fc5c19de074d835 # pragma: allowlist secret
+          ref: ${{ matrix.hermes-ref || '948e9706618220839a20c33c2fc5c19de074d835' }} # pragma: allowlist secret
+          fetch-tags: true
           path: _upstream/hermes-agent
           persist-credentials: false
       - name: Set up Python
@@ -36,9 +40,10 @@ jobs:
           cache: pip
       - name: Check the committed uv lock
         run: |
-          python -m pip install --disable-pip-version-check "uv==0.9.18"
+          python -m pip install --disable-pip-version-check "uv==0.13.0"
           uv lock --check
       - name: Install exact tested toolchain
+        if: matrix.python-version != '3.14'
         run: |
           python -m pip install --upgrade "pip==25.2"
           # Hermes deliberately refuses wheel/sdist builds; development hosts
@@ -65,22 +70,41 @@ jobs:
               actual = metadata.version(package)
               assert actual == version, (package, actual, version)
           PY
+      - name: Install the pinned Hermes and plugin environments
+        if: matrix.python-version == '3.14'
+        run: |
+          # Hermes 0.23.6 uses uv overrides for its managed dependency graph.
+          # Keep the host's locked environment separate from plugin test extras.
+          host="$PWD/_upstream/hermes-agent"
+          UV_PROJECT_ENVIRONMENT="$RUNNER_TEMP/hermes-host" uv sync --project "$host" --python 3.14 --locked --no-default-groups
+          UV_PROJECT_ENVIRONMENT="$RUNNER_TEMP/m365-tests" uv sync --python 3.14 --locked --extra test
+          host_site=$("$RUNNER_TEMP/hermes-host/bin/python" -c 'import sysconfig; print(sysconfig.get_path("purelib"))')
+          printf 'HERMES_TEST_PYTHONPATH=%s\nHERMES_HOME=%s\n' \
+            "$PWD:$host:$host_site" "$RUNNER_TEMP/hermes-home" >> "$GITHUB_ENV"
+          printf '%s\n' "$RUNNER_TEMP/m365-tests/bin" >> "$GITHUB_PATH"
       - name: Unit and strict SDK contract tests with coverage
         run: |
-          python -m pytest -q \
+          PYTHONPATH="${HERMES_TEST_PYTHONPATH:-}" python -m pytest -q \
             --cov=microsoft365 \
             --cov-report=term-missing \
             --cov-report=xml:coverage.xml \
             --cov-fail-under=90
       - name: Native plugin validation
+        if: matrix.python-version != '3.14'
         run: |
           python -m hermes_cli.plugin_validate microsoft365
           hermes plugins doctor microsoft365 --ci
+      - name: Native plugin validation (Hermes 0.23.6)
+        if: matrix.python-version == '3.14'
+        run: |
+          export PYTHONPATH="$HERMES_TEST_PYTHONPATH"
+          python -c 'from hermes_cli.plugins_cmd import cmd_plugin_doctor; cmd_plugin_doctor("microsoft365", ci=True)'
+          python -m hermes_cli.plugin_validate microsoft365
       - name: Compile and build package
         run: |
           python -m compileall -q microsoft365
           rm -rf dist
-          python -m pip wheel . --no-deps --wheel-dir dist
+          uv build --wheel --out-dir dist
       - name: Install the built wheel in a clean environment
         run: python scripts/release_smoke.py dist/*.whl
       - name: Audit the built wheel dependency environment
