@@ -202,7 +202,7 @@ def active_actions(settings: Settings, service: str) -> tuple[str, ...]:
     )
 
 
-def schema_for(service: str, actions: tuple[str, ...]):
+def schema_for(service: str, actions: tuple[str, ...], *, mode: str | None = None):
     """Build the registered model surface from the runtime argument contracts.
 
     Each branch is discriminated by a single ``action`` value.  Keeping the branches separate
@@ -216,7 +216,7 @@ def schema_for(service: str, actions: tuple[str, ...]):
         if service not in OPERATIONS or action not in OPERATIONS[service]:
             raise ValueError(f"{service}.{action} is not a declared operation")
         try:
-            branches.append(operation_schema(f"{service}.{action}"))
+            branches.append(operation_schema(f"{service}.{action}", mode=mode))
         except KeyError as exc:
             raise ValueError(f"{service}.{action} has no argument contract") from exc
     outer_properties = {"action": {"type": "string", "enum": list(actions)}}
@@ -314,7 +314,7 @@ def register_plugin(ctx) -> None:
     dispatch_table = _dispatch_table(settings)
     for service in OPERATIONS:
         actions = active_actions(settings, service)
-        schema = schema_for(service, actions)
+        schema = schema_for(service, actions, mode=settings.authentication_mode)
         if schema is None:
             continue
 

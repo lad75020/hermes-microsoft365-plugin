@@ -62,7 +62,7 @@ The manifest declares the union of the default and maximum configured registrati
 The administrative registry retains all operations:
 
 - Outlook: `search`, `read`, `create_draft`, `send`
-- SharePoint: `search`, `read`, `download_files`, `upload_files`
+- SharePoint: `search`, `read`, `download_files`, `upload_files`, `list_sites`, `list_lists`, `list_columns`, `list_items`, `get_item`
 - OneDrive: `search`, `read`, `download_files`, `upload_files`
 - Calendar: `search`, `create_events`, `update_events`
 - Teams Graph: `list_teams`, `list_channels`, `search_messages`, `send_messages`, `list_chats`, `read_chat_messages`, `send_chat_message`
@@ -74,9 +74,31 @@ The registry records authentication support, implementation state, permissions, 
 `calendar.create_events` supports the optional `transaction_id` argument. It is sent as Graph's
 `transactionId`, so a caller can make retries of the same create operation deduplicable.
 
+### SharePoint sites and lists
+
+Enable each action you need under `capabilities.sharepoint`. The service-wide
+setting `capabilities.sharepoint: true` enables every SharePoint capability,
+including uploads.
+
+| Action | Arguments |
+|---|---|
+| `list_sites` | `query` is optional in application mode and required in delegated mode. With a query, Graph searches for matching sites. Without it, application mode calls `GET /sites`. |
+| `list_lists` | `site_id` from the site result. |
+| `list_columns` | `site_id` and `list_id`. Returns internal names, column types, flags, and choice options where Graph provides them. Use the returned `name` in `select` or `filter`. |
+| `list_items` | `site_id` and `list_id`. Optional `select` is an array of up to 20 internal column names. Optional `filter` is a single comparison such as `fields/Status eq 'Active'` or a prefix test such as `startswith(fields/Title,'Project')`, up to 512 characters. Double a single quote inside a string literal. |
+| `get_item` | `site_id`, `list_id`, and `item_id`. Optional `select` uses the same internal column names as `list_items`. |
+
+The four collection actions accept `top` from 1 to 100 (default 50) as a local
+result limit. Both item actions expand `fields` and return custom column values
+under that key, with the plugin's usual result bounds and redaction.
+
+These actions use the `Sites.Read.All` application role or delegated scope.
+SharePoint site search does not support `Sites.Selected`. Site discovery returns
+a bounded result from the chosen Graph route. See the [permission notes](microsoft365/references/graph-permissions.md#sharepoint-site-and-list-reads).
+
 ## Verification boundary
 
-The test suite is offline. It uses `msgraph-sdk==1.64.0` generated request builders, generated models, Kiota `RequestInformation`, and a strict transport-boundary adapter. It verifies typed request configurations for representative Outlook, Calendar, To Do, drive, Teams, and Planner collections; real collection response normalization; complete binary base64 preservation; strict capability parsing; schema registration; and scoped secret access.
+The test suite is offline. It uses `msgraph-sdk==1.64.0` generated request builders, generated models, Kiota `RequestInformation`, and a strict transport-boundary adapter. It verifies typed request configurations for representative Outlook, Calendar, To Do, drive, SharePoint list, Teams, and Planner collections; real collection response normalization; complete binary base64 preservation; strict capability parsing; schema registration; and scoped secret access.
 
 This does **not** verify tenant authentication, consent, endpoint permissions, throttling, pagination against Graph, or mutation behavior in a remote tenant.
 

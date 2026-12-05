@@ -15,6 +15,7 @@ def test_every_executable_operation_has_handler_metadata_and_sdk_case():
         "planner_update_tasks", "drive_search", "drive_item_read", "download_files",
         "sites_search", "teams_chats", "teams_chat_messages", "teams_chat_send",
         "teams_send_messages", "teams_joined", "teams_channels",
+        "list_sites", "search_sites", "list_lists", "list_columns", "list_items", "get_item",
     }
 
     for key, definition in OPERATION_REGISTRY.items():

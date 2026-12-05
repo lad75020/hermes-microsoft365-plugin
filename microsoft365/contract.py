@@ -4,9 +4,11 @@ from __future__ import annotations
 from dataclasses import dataclass, field
 from typing import Any, Mapping
 
+SHAREPOINT_LIST_ACTIONS = ("list_sites", "list_lists", "list_columns", "list_items", "get_item")
+
 OPERATIONS = {
     "outlook": ("search", "read", "create_draft", "send"),
-    "sharepoint": ("search", "read", "download_files", "upload_files"),
+    "sharepoint": ("search", "read", "download_files", "upload_files", *SHAREPOINT_LIST_ACTIONS),
     "onedrive": ("search", "read", "download_files", "upload_files"),
     "calendar": ("search", "create_events", "update_events"),
     "teams": ("list_teams", "list_channels", "search_messages", "send_messages", "list_chats", "read_chat_messages", "send_chat_message"),
@@ -664,9 +666,8 @@ _UNSUPPORTED_APPLICATION = frozenset({"teams.search_messages", "teams.send_messa
 # ``tests/test_handlers_outlook_calendar.py`` rebuilds every row and compares the rendered
 # method and path with the declaration, so an invented endpoint fails a test.
 #
-# No documentation page is recorded for these rows: no endpoint reference was re-read offline
-# (R10), so the claim stays ``documented_not_verified`` and the page is reported as
-# "not recorded" rather than guessed.
+# Endpoint documentation is static evidence. Permission claims remain
+# ``documented_not_verified`` until verified against a tenant.
 
 
 @dataclass(frozen=True)
@@ -845,6 +846,11 @@ EXECUTABLE_OPERATIONS: tuple[str, ...] = (
     "sharepoint.search",
     "sharepoint.read",
     "sharepoint.download_files",
+    "sharepoint.list_sites",
+    "sharepoint.list_lists",
+    "sharepoint.list_columns",
+    "sharepoint.list_items",
+    "sharepoint.get_item",
     "onedrive.search",
     "onedrive.read",
     "onedrive.download_files",
@@ -887,34 +893,22 @@ def messaging_endpoints(key: str) -> tuple[MessagingEndpoint, ...]:
 # --------------------------------------------------------------------------------------
 # SharePoint and OneDrive endpoint contracts (WP7)
 # --------------------------------------------------------------------------------------
-# SharePoint and OneDrive both address files through a drive; SharePoint adds sites, whose
-# default document library is a drive. The endpoint table below is declared here -- instead
-# of staying in the blanket per-service permission map -- so the role, the container, the
-# identifier set and the strict offline contract case of every operation are attributed to
-# the endpoint they belong to, exactly as Planner, To Do and Outlook/Calendar do. No
-# ``path_template`` below was assembled by hand: each one was rendered with the generated
-# builder of the ``sdk_contract`` case named next to it, and ``tests/test_handlers_files.py``
-# rebuilds every row and compares the rendered method and path with the declaration, so an
-# invented endpoint fails a test.
+# SharePoint and OneDrive address files through drives. SharePoint also exposes
+# sites and lists directly. The endpoint rows bind each path, container, identifiers
+# and application role to an offline SDK contract in the file or SharePoint tests.
 #
-# No documentation page is recorded for these rows: no endpoint reference was re-read offline
-# (R10), so the claim stays ``documented_not_verified`` and the page is reported as
-# "not recorded" rather than guessed.
+# Endpoint documentation is static evidence. Permission claims remain
+# ``documented_not_verified`` until verified against a tenant.
 
 
 @dataclass(frozen=True)
 class DriveEndpoint:
-    """One verified request target of a SharePoint or OneDrive operation.
+    """One request target of a SharePoint or OneDrive operation.
 
-    ``sharepoint.search`` is the only operation here with several request targets: the
-    tenant-wide site search, a drive-scoped search, and the site→drive resolution step that
-    precedes a site-scoped search. The identifier set of the *operation* is the intersection
-    of its rows, so search requires no identifier while ``drive_id`` and ``site_id`` stay
-    optional (selecting the row), and the union keeps both visible instead of silently
-    unlisted. The ``drive_item_id`` path identifier of ``read``/``download_files``/
-    ``upload_files`` is the generated addressing string ``"<root|item-id>:/<relative/path>"``
-    that ``microsoft365.files.drive_item_address`` produces from the caller's ``item_id`` or
-    ``item_path``.
+    An operation's required identifiers are the intersection across its rows.
+    For example, ``sharepoint.search`` accepts an optional ``drive_id`` or
+    ``site_id`` to select a scope. File actions use the SDK's ``drive_item_id``
+    address, derived from the caller's ``item_id`` or ``item_path``.
     """
 
     service: str
@@ -1063,7 +1057,42 @@ DRIVE_ENDPOINTS: tuple[DriveEndpoint, ...] = (
     ),
 )
 
+# Site discovery and list data use the same endpoint metadata as the drive actions.
+DRIVE_ENDPOINTS += tuple(
+    DriveEndpoint(
+        service="sharepoint",
+        operation=operation,
+        method="GET",
+        path_template=path,
+        container=container,
+        path_identifiers=identifiers,
+        application_permissions=("Sites.Read.All",),
+        contract_call="build_sharepoint_request_information",
+        contract_case=case,
+        documentation_page=f"https://learn.microsoft.com/en-us/graph/api/{page}",
+    )
+    for operation, path, container, identifiers, case, page in (
+        ("list_sites", "/sites", "tenant", (), "list_sites", "site-list"),
+        ("list_sites", "/sites", "tenant", (), "search_sites", "site-search"),
+        ("list_lists", "/sites/{site_id}/lists", "site", ("site_id",), "list_lists", "list-list"),
+        (
+            "list_columns", "/sites/{site_id}/lists/{list_id}/columns", "list",
+            ("site_id", "list_id"), "list_columns", "list-list-columns",
+        ),
+        (
+            "list_items", "/sites/{site_id}/lists/{list_id}/items", "list",
+            ("site_id", "list_id"), "list_items", "listitem-list",
+        ),
+        (
+            "get_item", "/sites/{site_id}/lists/{list_id}/items/{item_id}", "list",
+            ("site_id", "list_id", "item_id"), "get_item", "listitem-get",
+        ),
+    )
+)
+
+
 DRIVE_OPERATIONS: tuple[str, ...] = (
+    *(f"sharepoint.{action}" for action in SHAREPOINT_LIST_ACTIONS),
     "sharepoint.search",
     "sharepoint.read",
     "sharepoint.download_files",
@@ -1225,6 +1254,11 @@ _DELEGATED_SCOPES: dict[str, tuple[str, ...]] = {
     "sharepoint.read": ("Sites.Read.All",),
     "sharepoint.download_files": ("Files.Read.All",),
     "sharepoint.upload_files": ("Files.ReadWrite.All",),
+    "sharepoint.list_sites": ("Sites.Read.All",),
+    "sharepoint.list_lists": ("Sites.Read.All",),
+    "sharepoint.list_columns": ("Sites.Read.All",),
+    "sharepoint.list_items": ("Sites.Read.All",),
+    "sharepoint.get_item": ("Sites.Read.All",),
     "onedrive.search": ("Files.Read.All",),
     "onedrive.read": ("Files.Read.All",),
     "onedrive.download_files": ("Files.Read.All",),
@@ -1587,11 +1621,8 @@ def _messaging_definition(key: str) -> OperationDefinition:
 def _drive_definition(key: str) -> OperationDefinition:
     """Registry entry of a SharePoint or OneDrive operation (WP7).
 
-    ``implemented`` (a handler exists for every endpoint, and every endpoint is
-    contract-pinned) is the honest label, and ``executable`` is taken from the single literal
-    set :data:`EXECUTABLE_OPERATIONS`: search/read/download_files and the two uploads are
-    exposed to the model for both services, and each upload is approved through the
-    ``pre_tool_call`` hook.
+    File actions and SharePoint site and list reads use the same executable
+    inventory. Upload approval goes through the ``pre_tool_call`` hook.
     """
     return _endpoint_backed_definition(
         service=key.split(".", 1)[0],

@@ -21,10 +21,10 @@ from pathlib import Path
 import pytest
 
 from microsoft365 import handlers
-from microsoft365.handlers import calendar, files, outlook, planner, teams, todo
+from microsoft365.handlers import calendar, files, outlook, planner, sharepoint, teams, todo
 from microsoft365.validation import ARGUMENT_CONTRACTS
 
-HANDLER_MODULES = (calendar, files, outlook, planner, teams, todo)
+HANDLER_MODULES = (calendar, files, outlook, planner, sharepoint, teams, todo)
 
 #: ``arguments.get("name")`` / ``arguments["name"]`` -- how a handler reads one input.
 ARGUMENT_READ = re.compile(r"""arguments(?:\.get\(|\[)\s*["']([a-z_][a-z0-9_]*)["']""")

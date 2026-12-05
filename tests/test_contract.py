@@ -4,7 +4,10 @@ import pytest
 
 EXPECTED_OPERATIONS = {
     "outlook": ("search", "read", "create_draft", "send"),
-    "sharepoint": ("search", "read", "download_files", "upload_files"),
+    "sharepoint": (
+        "search", "read", "download_files", "upload_files",
+        "list_sites", "list_lists", "list_columns", "list_items", "get_item",
+    ),
     "onedrive": ("search", "read", "download_files", "upload_files"),
     "calendar": ("search", "create_events", "update_events"),
     "teams": ("list_teams", "list_channels", "search_messages", "send_messages", "list_chats", "read_chat_messages", "send_chat_message"),
@@ -12,14 +15,15 @@ EXPECTED_OPERATIONS = {
     "planner": ("list_plans", "list_buckets", "list_tasks", "read", "create_tasks", "update_tasks"),
 }
 
-#: The exact executable set of this milestone: the twenty verified reads of the Outlook/Calendar,
-#: SharePoint/OneDrive, Teams, To Do and Planner work packages plus the twelve promoted writes.
+#: The exact executable read set across all services.
 #: Spelled out literally, so neither a lost read flag nor a write that fell out of the surface
 #: passes unnoticed.
 EXECUTABLE_READS = frozenset(
     {
         "outlook.search", "outlook.read", "calendar.search",
         "sharepoint.search", "sharepoint.read", "sharepoint.download_files",
+        "sharepoint.list_sites", "sharepoint.list_lists", "sharepoint.list_columns",
+        "sharepoint.list_items", "sharepoint.get_item",
         "onedrive.search", "onedrive.read", "onedrive.download_files",
         "teams.list_teams", "teams.list_channels", "teams.list_chats", "teams.read_chat_messages",
         "todo.list_task_lists", "todo.search", "todo.read",

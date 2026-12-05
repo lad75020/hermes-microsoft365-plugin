@@ -76,6 +76,14 @@ VALID_PAYLOADS: dict[str, dict] = {
     "outlook.send": {"action": "send", "user_id": USER, "message_id": "AAMkAG"},
     "sharepoint.search": {"action": "search", "query": "projeto", "top": 5},
     "sharepoint.read": {"action": "read", "drive_id": DRIVE, "item_id": ITEM},
+    "sharepoint.list_sites": {"action": "list_sites", "query": "Projects"},
+    "sharepoint.list_lists": {"action": "list_lists", "site_id": "site-id"},
+    "sharepoint.list_columns": {"action": "list_columns", "site_id": "site-id", "list_id": "list-id"},
+    "sharepoint.list_items": {
+        "action": "list_items", "site_id": "site-id", "list_id": "list-id",
+        "filter": "fields/Status eq 'Active'", "select": ["Title", "Status"], "top": 5,
+    },
+    "sharepoint.get_item": {"action": "get_item", "site_id": "site-id", "list_id": "list-id", "item_id": "42"},
     "sharepoint.download_files": {"action": "download_files", "drive_id": DRIVE, "item_path": "docs/a.txt"},
     "sharepoint.upload_files": {
         "action": "upload_files",
@@ -395,6 +403,11 @@ def test_application_roles_are_pinned_per_operation():
         "outlook.send": ("Mail.Send",),
         "sharepoint.search": ("Sites.Read.All",),
         "sharepoint.read": ("Sites.Read.All",),
+        "sharepoint.list_sites": ("Sites.Read.All",),
+        "sharepoint.list_lists": ("Sites.Read.All",),
+        "sharepoint.list_columns": ("Sites.Read.All",),
+        "sharepoint.list_items": ("Sites.Read.All",),
+        "sharepoint.get_item": ("Sites.Read.All",),
         "sharepoint.download_files": ("Files.Read.All",),
         "sharepoint.upload_files": ("Files.ReadWrite.All",),
         "onedrive.search": ("Files.Read.All",),
@@ -435,6 +448,11 @@ def test_delegated_scopes_are_recorded_independently_of_the_application_roles():
         "outlook.send": ("Mail.Send",),
         "sharepoint.search": ("Sites.Read.All",),
         "sharepoint.read": ("Sites.Read.All",),
+        "sharepoint.list_sites": ("Sites.Read.All",),
+        "sharepoint.list_lists": ("Sites.Read.All",),
+        "sharepoint.list_columns": ("Sites.Read.All",),
+        "sharepoint.list_items": ("Sites.Read.All",),
+        "sharepoint.get_item": ("Sites.Read.All",),
         "sharepoint.download_files": ("Files.Read.All",),
         "sharepoint.upload_files": ("Files.ReadWrite.All",),
         "onedrive.search": ("Files.Read.All",),
@@ -632,7 +650,7 @@ def test_every_implemented_operation_is_registered_and_the_executable_set_is_the
     from microsoft365.contract import EXECUTABLE_OPERATIONS, OPERATION_REGISTRY
     from microsoft365.registration import HANDLER_TABLE
 
-    assert len(OPERATION_REGISTRY) == 33
+    assert len(OPERATION_REGISTRY) == 38
     writes = {key for key, definition in OPERATION_REGISTRY.items() if definition.write}
     assert set(EXECUTABLE_OPERATIONS) == set(EXECUTABLE_READS) | writes
     # `teams.search_messages` is a POST that is not a write and stays out of the surface.
@@ -1145,6 +1163,8 @@ EXECUTABLE_READS = frozenset(
     {
         "outlook.search", "outlook.read", "calendar.search",
         "sharepoint.search", "sharepoint.read", "sharepoint.download_files",
+        "sharepoint.list_sites", "sharepoint.list_lists", "sharepoint.list_columns",
+        "sharepoint.list_items", "sharepoint.get_item",
         "onedrive.search", "onedrive.read", "onedrive.download_files",
         "teams.list_teams", "teams.list_channels", "teams.list_chats", "teams.read_chat_messages",
         "todo.list_task_lists", "todo.search", "todo.read",

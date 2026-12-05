@@ -3,9 +3,21 @@ from __future__ import annotations
 
 import base64
 from dataclasses import asdict, dataclass
+from datetime import datetime
 from typing import Any, Mapping
+from uuid import UUID
 
 from .errors import GraphError, is_sensitive_key, is_structural_key, to_graph_error
+
+_MAX_EXPANDED_FIELD_ENTRIES = 100
+
+_COLUMN_METADATA = ("description", "column_group", "hidden", "indexed", "read_only",
+                    "required", "enforce_unique_values")
+_COLUMN_FACETS = (
+    "boolean", "calculated", "choice", "content_approval_status", "currency",
+    "date_time", "geolocation", "hyperlink_or_picture", "lookup", "number",
+    "person_or_group", "term", "text", "thumbnail",
+)
 
 _MODEL_FIELDS = (
     "id", "name", "display_name", "subject", "title", "content", "size", "web_url",
@@ -88,6 +100,7 @@ def normalize_result(
     max_depth: int = 8,
     _depth: int = 0,
     _seen: set[int] | None = None,
+    _field_values: bool = False,
 ) -> Any:
     if isinstance(value, BinaryResult):
         # Base64 is an integrity-bearing transport field, not display text.
@@ -104,6 +117,13 @@ def normalize_result(
         return "[TRUNCATED]"
     if value is None or type(value) in {bool, int, float}:
         return value
+    if _field_values:
+        # Kiota parses date/time and UUID strings in additional data into Python scalars.
+        if isinstance(value, datetime):
+            timestamp = value.isoformat()
+            return timestamp[:-6] + "Z" if timestamp.endswith("+00:00") else timestamp
+        if isinstance(value, UUID):
+            return str(value)
     if isinstance(value, str):
         return value if len(value) <= max_string else value[:max_string] + "...[TRUNCATED]"
     if isinstance(value, (bytes, bytearray, memoryview)):
@@ -114,14 +134,16 @@ def normalize_result(
         return "[CYCLE]"
     _seen.add(identity)
     try:
-        recurse = lambda item: normalize_result(
-            item,
-            max_items=max_items,
-            max_string=max_string,
-            max_depth=max_depth,
-            _depth=_depth + 1,
-            _seen=_seen,
-        )
+        def recurse(item, *, field_values=_field_values):
+            return normalize_result(
+                item,
+                max_items=_MAX_EXPANDED_FIELD_ENTRIES if field_values else max_items,
+                max_string=max_string,
+                max_depth=max_depth,
+                _depth=_depth + 1,
+                _seen=_seen,
+                _field_values=field_values,
+            )
         if isinstance(value, Mapping):
             output = {}
             for key, item in list(value.items())[:max_items]:
@@ -146,6 +168,32 @@ def normalize_result(
                 item = getattr(value, field_name)
                 if item is not None:
                     output[field_name] = recurse(item)
+        if type(value).__name__ == "ColumnDefinition":
+            from msgraph.generated.models.column_definition import ColumnDefinition
+
+            if isinstance(value, ColumnDefinition):
+                for name in _COLUMN_METADATA:
+                    if (metadata := getattr(value, name)) is not None:
+                        output[name] = recurse(metadata)
+                if value.type is not None:
+                    output["type"] = recurse(value.type.value)
+                else:
+                    # List columns often expose their type only via the facet.
+                    facet = next((name for name in _COLUMN_FACETS if getattr(value, name) is not None), None)
+                    if facet is not None:
+                        output["type"] = facet
+                if value.choice is not None and value.choice.choices is not None:
+                    output["choices"] = recurse(value.choice.choices, field_values=True)
+        fields = getattr(value, "fields", None)
+        if fields is not None:
+            from msgraph.generated.models.list_item import ListItem
+
+            if isinstance(value, ListItem):
+                field_values = dict(fields.additional_data or {})
+                if fields.id is not None:
+                    field_values.setdefault("id", fields.id)
+                # The collection's row budget does not limit the columns of a row.
+                output["fields"] = recurse(field_values, field_values=True)
         if hasattr(value, "additional_data"):
             output["additional_data"] = recurse(getattr(value, "additional_data") or {})
         if output:

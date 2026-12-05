@@ -212,7 +212,11 @@ def site_page(items: list, *, next_link: str | None = None) -> SiteCollectionRes
 def test_the_handler_registry_holds_every_wp7_operation_with_its_write_classification():
     loaded = load_handlers()
 
-    assert {key for key in loaded if key.startswith(("sharepoint.", "onedrive."))} == set(WP7_HANDLERS)
+    list_reads = {
+        "sharepoint.list_sites", "sharepoint.list_lists", "sharepoint.list_columns",
+        "sharepoint.list_items", "sharepoint.get_item",
+    }
+    assert {key for key in loaded if key.startswith(("sharepoint.", "onedrive."))} == WP7_HANDLERS | list_reads
     for key, record in loaded.items():
         assert record.key == key
         assert record.key == f"{record.service}.{record.operation}"
@@ -228,6 +232,8 @@ def test_the_dispatch_table_is_exactly_the_implemented_handler_set():
         "outlook.search", "outlook.read", "outlook.create_draft", "outlook.send",
         "calendar.search", "calendar.create_events", "calendar.update_events",
         "teams.list_teams", "teams.list_channels", "teams.search_messages", "teams.send_messages", "teams.list_chats", "teams.read_chat_messages", "teams.send_chat_message",
+        "sharepoint.list_sites", "sharepoint.list_lists", "sharepoint.list_columns",
+        "sharepoint.list_items", "sharepoint.get_item",
     } | set(WP7_HANDLERS)
     assert set(HANDLER_TABLE) == implemented | {"todo.list_task_lists", "todo.search", "todo.read", "todo.create_tasks", "todo.update_tasks", "planner.list_plans", "planner.list_buckets", "planner.list_tasks", "planner.read", "planner.create_tasks", "planner.update_tasks"}
     for key in sorted(WP7_HANDLERS):

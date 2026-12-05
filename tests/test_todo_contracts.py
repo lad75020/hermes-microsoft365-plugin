@@ -43,6 +43,8 @@ EXECUTABLE_READS = frozenset(
     {
         "outlook.search", "outlook.read", "calendar.search",
         "sharepoint.search", "sharepoint.read", "sharepoint.download_files",
+        "sharepoint.list_sites", "sharepoint.list_lists", "sharepoint.list_columns",
+        "sharepoint.list_items", "sharepoint.get_item",
         "onedrive.search", "onedrive.read", "onedrive.download_files",
         "teams.list_teams", "teams.list_channels", "teams.list_chats", "teams.read_chat_messages",
         "todo.list_task_lists", "todo.search", "todo.read",

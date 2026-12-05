@@ -57,6 +57,7 @@ from typing import Any, Mapping
 from .contract import (
     OPERATIONS,
     OPERATION_REGISTRY,
+    SHAREPOINT_LIST_ACTIONS,
     TODO_TASK_WRITE_FIELDS,
     Settings,
     operation_status,
@@ -152,6 +153,14 @@ _TIME_ZONE_PATTERN = re.compile(r"^[A-Za-z][A-Za-z0-9 ._+\-/]{0,63}$")
 _ETAG_PATTERN = re.compile(r'^(?:W/)?"[\x21\x23-\x7e]{1,200}"$|^[A-Za-z0-9._~\-]{1,200}$')
 _BASE64_PATTERN = re.compile(r"^[A-Za-z0-9+/]*={0,2}$")
 _SELECT_PATTERN = re.compile(r"^[A-Za-z_][A-Za-z0-9_.]{0,63}$")
+_COLUMN_NAME = r"[A-Za-z_][A-Za-z0-9_]{0,63}"
+_ODATA_STRING = r"'(?:[^']|'')*'"
+_ODATA_LITERAL = rf"(?:{_ODATA_STRING}|-?[0-9]+(?:\.[0-9]+)?|true|false|null)"
+_LIST_ITEM_FILTER = re.compile(
+    rf"(?:fields/{_COLUMN_NAME} +(?:eq|ne|lt|gt|le|ge) +{_ODATA_LITERAL}"
+    rf"|startswith\(fields/{_COLUMN_NAME}, *{_ODATA_STRING}\))"
+)
+
 _TIMESTAMP_MAX_LENGTH = 64
 
 #: The identifiers that name a user, and therefore the ones ``/me`` may not stand in for when
@@ -623,6 +632,21 @@ def _build_contracts() -> dict[str, OperationArguments]:
         ),
     }
 
+    site_id = _spec("site_id", "identifier", required=True)
+    list_id = _spec("list_id", "identifier", required=True)
+    item_id = _spec("item_id", "identifier", required=True)
+    top = _integer("top", 1, MAX_COLLECTION_ITEMS)
+    projection = _spec("select", "select")
+    for action, properties in (
+        ("list_sites", (_spec("query", "text"), top)),
+        ("list_lists", (site_id, top)),
+        ("list_columns", (site_id, list_id, top)),
+        ("list_items", (site_id, list_id, top, _spec("filter", "text"), projection)),
+        ("get_item", (site_id, list_id, item_id, projection)),
+    ):
+        key = f"sharepoint.{action}"
+        contracts[key] = OperationArguments(key=key, properties=properties)
+
     for service in ("sharepoint", "onedrive"):
         download = f"{service}.download_files"
         contracts[download] = OperationArguments(
@@ -1075,6 +1099,42 @@ def _validate_arguments(context: _Context, contract: OperationArguments) -> None
             )
 
 
+def validate_arguments(key: str, mode: str, arguments: Mapping[str, Any]) -> None:
+    """Check declared arguments and endpoint-specific refinements without opening a client."""
+    context = _Context(key=key, mode=mode, arguments=arguments)
+    try:
+        _validate_arguments(context, ARGUMENT_CONTRACTS[key])
+        if key in _SHAREPOINT_LIST_KEYS:
+            _validate_sharepoint_list_arguments(context)
+    except _Failure as failure:
+        raise GraphError("validation_error", f"microsoft365.{key}: {failure.detail}") from None
+
+
+_SHAREPOINT_LIST_KEYS = frozenset(f"sharepoint.{action}" for action in SHAREPOINT_LIST_ACTIONS)
+
+
+def _validate_sharepoint_list_arguments(context: _Context) -> None:
+    arguments = context.arguments
+    if context.key == "sharepoint.list_sites":
+        query = arguments.get("query")
+        if query is None and context.mode == "delegated":
+            _reject("query is required for delegated site search")
+        if query is not None and (not query.strip() or _ANY_CONTROL_PATTERN.search(query)):
+            _reject("query must be non-blank and free of control characters")
+    for name in ("site_id", "list_id", "item_id"):
+        value = arguments.get(name)
+        if value is not None and (value in {".", ".."} or any(char in value for char in "/\\%")):
+            _reject(f"{name} must be a single Graph identifier")
+    for name in arguments.get("select", ()):
+        if not re.fullmatch(_COLUMN_NAME, name):
+            _reject("select must contain SharePoint column internal names")
+    expression = arguments.get("filter")
+    if expression is not None and (
+        _ANY_CONTROL_PATTERN.search(expression) or not _LIST_ITEM_FILTER.fullmatch(expression)
+    ):
+        _reject("filter must be a single comparison or startswith on fields/<internal_name>")
+
+
 def _check_bound_user(settings: Settings, key: str, arguments: Mapping[str, Any]) -> Rejection | None:
     """Enforce the configured profile's single-user resource boundary."""
     configured = settings.user_id.strip()
@@ -1160,13 +1220,10 @@ def check(settings: Settings | None, *, service: Any, arguments: Any) -> Rejecti
             "configuration_error",
             f"microsoft365.{key} has no argument contract, so it cannot be validated",
         )
-    context = _Context(
-        key=key, mode=settings.authentication_mode, arguments=arguments
-    )
     try:
-        _validate_arguments(context, contract)
-    except _Failure as failure:
-        return Rejection("validation_error", f"microsoft365.{key}: {failure.detail}")
+        validate_arguments(key, settings.authentication_mode, arguments)
+    except GraphError as failure:
+        return Rejection(failure.category, failure.message)
     boundary_rejection = _check_bound_user(settings, key, arguments)
     if boundary_rejection is not None:
         return boundary_rejection
@@ -1184,7 +1241,7 @@ def check(settings: Settings | None, *, service: Any, arguments: Any) -> Rejecti
     return None
 
 
-def operation_schema(key: str) -> dict[str, Any]:
+def operation_schema(key: str, *, mode: str | None = None) -> dict[str, Any]:
     """The JSON schema of one operation's arguments, derived from the same contract.
 
     This is the per-action schema WP13 owes: the model-facing surface of one operation, with
@@ -1199,6 +1256,19 @@ def operation_schema(key: str) -> dict[str, Any]:
     for spec in contract.properties:
         properties[spec.name] = _schema_for(spec)
     required = ["action"] + sorted(spec.name for spec in contract.properties if spec.required)
+    if key == "sharepoint.list_sites":
+        properties["query"].update(
+            pattern=r"\S", description="Site search text. Required in delegated mode.",
+        )
+        if mode == "delegated":
+            required.append("query")
+    if key in {"sharepoint.list_items", "sharepoint.get_item"}:
+        properties["select"]["items"]["pattern"] = f"^{_COLUMN_NAME}$"
+        properties["select"]["description"] = "SharePoint column internal names to expand."
+    if key == "sharepoint.list_items":
+        properties["filter"]["description"] = (
+            "One OData comparison or startswith on fields/<internal_name>."
+        )
     return {
         "type": "object",
         "properties": properties,

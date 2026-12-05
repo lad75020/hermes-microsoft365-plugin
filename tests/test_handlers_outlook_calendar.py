@@ -255,7 +255,7 @@ def test_load_handlers_imports_every_module_the_package_exposes():
 
     names = {module.name for module in pkgutil.iter_modules(handler_package.__path__)}
 
-    assert names == {"outlook", "calendar", "files", "teams", "todo", "planner"}
+    assert names == {"outlook", "calendar", "files", "sharepoint", "teams", "todo", "planner"}
     load_handlers()
     for name in names:
         assert f"{handler_package.__name__}.{name}" in sys.modules
@@ -1420,6 +1420,8 @@ EXECUTABLE_OPERATIONS = frozenset(
     {
         OUTLOOK_SEARCH, OUTLOOK_READ, CALENDAR_SEARCH,
         "sharepoint.search", "sharepoint.read", "sharepoint.download_files",
+        "sharepoint.list_sites", "sharepoint.list_lists", "sharepoint.list_columns",
+        "sharepoint.list_items", "sharepoint.get_item",
         "onedrive.search", "onedrive.read", "onedrive.download_files",
         "teams.list_teams", "teams.list_channels", "teams.list_chats", "teams.read_chat_messages",
         "todo.list_task_lists", "todo.search", "todo.read",
@@ -1629,7 +1631,6 @@ def test_known_limitations_records_the_milestone_state():
     assert "All twelve writes are executable" in text
     assert "approved by the host before dispatch" in text
     assert "final arguments" in text
-    # the pre-WP6 wording claimed nothing consumed the paginator
-    assert "The four executable search reads consume it" in text
+    assert "Search handlers and the four SharePoint site and list collection handlers" in text
     # and that a list-valued PATCH field was unimplemented everywhere
     assert "so affected updates stay unimplemented" not in text

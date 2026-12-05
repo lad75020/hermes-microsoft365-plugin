@@ -1,4 +1,4 @@
-"""Typed msgraph-sdk 1.62.0 request-information contracts."""
+"""Typed msgraph-sdk 1.64.0 request-information contracts."""
 from __future__ import annotations
 
 from kiota_abstractions.base_request_configuration import RequestConfiguration
@@ -644,3 +644,52 @@ def build_content_request_information(
             RequestConfiguration(headers=_headers(**{"Content-Type": _required(content_type, "content_type")})),
         )
     raise ValueError(f"unknown content contract: {case}")
+
+
+SHAREPOINT_READ_CASES = (
+    "list_sites", "search_sites", "list_lists", "list_columns", "list_items", "get_item",
+)
+
+
+def sharepoint_read_builder(client, action, arguments):
+    """Select the generated resource builder for validated SharePoint arguments."""
+    if action == "list_sites":
+        return client.sites
+    lists = client.sites.by_site_id(arguments["site_id"]).lists
+    if action == "list_lists":
+        return lists
+    sharepoint_list = lists.by_list_id(arguments["list_id"])
+    if action == "list_columns":
+        return sharepoint_list.columns
+    if action == "list_items":
+        return sharepoint_list.items
+    if action == "get_item":
+        return sharepoint_list.items.by_list_item_id(arguments["item_id"])
+    raise ValueError(f"unknown SharePoint read action {action!r}")
+
+
+def sharepoint_fields_expansion(select):
+    """Build the fields expansion from validated internal column names."""
+    return [f"fields($select={','.join(select)})"] if select else ["fields"]
+
+
+def build_sharepoint_request_information(client, case, **arguments):
+    """Build request information for a SharePoint endpoint without sending it."""
+    from .validation import validate_arguments
+
+    if case not in SHAREPOINT_READ_CASES:
+        raise ValueError(f"unknown SharePoint read contract {case!r}")
+    action = "list_sites" if case == "search_sites" else case
+    mode = "delegated" if case == "search_sites" else "application"
+    validate_arguments(f"sharepoint.{action}", mode, arguments)
+    builder = sharepoint_read_builder(client, action, arguments)
+    if action == "list_sites":
+        if case == "list_sites" and "query" in arguments:
+            raise ValueError("use the search_sites case when query is supplied")
+        return _request(builder, search=arguments.get("query"))
+    if action in {"list_items", "get_item"}:
+        return _request(
+            builder, expand=sharepoint_fields_expansion(arguments.get("select")),
+            filter=arguments.get("filter"),
+        )
+    return _request(builder)

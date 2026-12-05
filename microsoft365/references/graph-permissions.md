@@ -196,3 +196,23 @@ The endpoint rows above and the index below were recomputed against official Mic
 - Application roles and delegated scopes are different permission systems. The matrix does not derive one from the other.
 - Teams message search and send remain claim-free and unsupported in application mode. Delegated mode is recorded but not implemented.
 - To Do application writes remain `not_verified` and non-executable. No unsupported or unverified operation is promoted by this refresh.
+
+
+## SharePoint site and list reads
+
+These five opt-in GET actions use `Sites.Read.All` as the application role and
+delegated scope. Permission claims remain `documented_not_verified`, with remote
+verification recorded as `not_tested`.
+
+| Action | Graph v1.0 route | Application | Delegated | Endpoint documentation |
+|---|---|---|---|---|
+| `sharepoint.list_sites` | `/sites` | Supported | Requires the search route | [List sites](https://learn.microsoft.com/en-us/graph/api/site-list) |
+| `sharepoint.list_sites` with `query` | `/sites?search={query}` | Supported | Supported | [Search for sites](https://learn.microsoft.com/en-us/graph/api/site-search) |
+| `sharepoint.list_lists` | `/sites/{site-id}/lists` | Supported | Supported | [List lists](https://learn.microsoft.com/en-us/graph/api/list-list) |
+| `sharepoint.list_columns` | `/sites/{site-id}/lists/{list-id}/columns` | Supported | Supported | [List columns](https://learn.microsoft.com/en-us/graph/api/list-list-columns) |
+| `sharepoint.list_items` | `/sites/{site-id}/lists/{list-id}/items` | Supported | Supported | [List items](https://learn.microsoft.com/en-us/graph/api/listitem-list) |
+| `sharepoint.get_item` | `/sites/{site-id}/lists/{list-id}/items/{item-id}` | Supported | Supported | [Get an item](https://learn.microsoft.com/en-us/graph/api/listitem-get) |
+
+Site search requires a nonblank query and does not support `Sites.Selected`.
+Delegated site discovery always uses search. The plugin sends the supplied
+query as search text and makes no all-geographies coverage claim.
