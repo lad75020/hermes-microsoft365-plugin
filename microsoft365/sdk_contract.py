@@ -693,3 +693,100 @@ def build_sharepoint_request_information(client, case, **arguments):
             filter=arguments.get("filter"),
         )
     return _request(builder)
+
+
+def sharepoint_write_target(client, action, arguments):
+    """Select the SDK builder used for a SharePoint list mutation."""
+    if action == "create_list":
+        return sharepoint_read_builder(client, "list_lists", arguments)
+    if action in {"create_column", "update_column"}:
+        columns = sharepoint_read_builder(client, "list_columns", arguments)
+        if action == "create_column":
+            return columns
+        return columns.by_column_definition_id(arguments["column_id"])
+    if action == "create_item":
+        return sharepoint_read_builder(client, "list_items", arguments)
+    item = sharepoint_read_builder(client, "get_item", arguments)
+    return item.fields if action == "update_item" else item
+
+
+def sharepoint_write_body(action, arguments):
+    """Build only the typed payload supported by the SharePoint argument contract."""
+    if action == "delete_item":
+        return None
+    if action in {"create_item", "update_item"}:
+        from msgraph.generated.models.field_value_set import FieldValueSet
+        from msgraph.generated.models.list_item import ListItem
+
+        fields = FieldValueSet(additional_data=dict(arguments["fields"]))
+        return ListItem(fields=fields) if action == "create_item" else fields
+    if action == "create_list":
+        from msgraph.generated.models.list_ import List_
+        from msgraph.generated.models.list_info import ListInfo
+
+        return List_(
+            display_name=arguments["display_name"],
+            description=arguments.get("description"),
+            list_=ListInfo(template="genericList"),
+        )
+
+    from msgraph.generated.models.boolean_column import BooleanColumn
+    from msgraph.generated.models.choice_column import ChoiceColumn
+    from msgraph.generated.models.column_definition import ColumnDefinition
+    from msgraph.generated.models.date_time_column import DateTimeColumn
+    from msgraph.generated.models.number_column import NumberColumn
+    from msgraph.generated.models.text_column import TextColumn
+
+    from .validation import SHAREPOINT_COLUMN_METADATA
+
+    metadata = {name: arguments[name] for name in SHAREPOINT_COLUMN_METADATA if name in arguments}
+    if action == "update_column":
+        return ColumnDefinition(**metadata)
+
+    facet = arguments["column_type"]
+    if facet == "choice":
+        definition = ChoiceColumn(choices=arguments["choices"])
+    else:
+        definition = {
+            "text": TextColumn, "number": NumberColumn, "boolean": BooleanColumn,
+            "date_time": DateTimeColumn,
+        }[facet]()
+    return ColumnDefinition(name=arguments.get("name"), **metadata, **{facet: definition})
+
+
+def sharepoint_single_request_options():
+    """Disable transport-level replay and redirects on an exact SharePoint request."""
+    from kiota_http.middleware.options.redirect_handler_option import RedirectHandlerOption
+    from kiota_http.middleware.options.retry_handler_option import RetryHandlerOption
+
+    return [RetryHandlerOption(max_retries=0), RedirectHandlerOption(should_redirect=False)]
+
+
+def sharepoint_write_configuration(etag=None):
+    headers = HeadersCollection()
+    if etag is not None:
+        headers.add("If-Match", etag)
+    return RequestConfiguration(headers=headers, options=sharepoint_single_request_options())
+
+
+def sharepoint_write_method(action):
+    if action == "delete_item":
+        return "DELETE"
+    return "PATCH" if action in {"update_item", "update_column"} else "POST"
+
+
+def build_sharepoint_write_request_information(client, case, **arguments):
+    """Build the real Kiota mutation without sending it."""
+    from .contract import SHAREPOINT_WRITE_ACTIONS
+    from .execution import request_information_sender
+    from .validation import validate_arguments
+
+    if case not in SHAREPOINT_WRITE_ACTIONS:
+        raise ValueError(f"unknown SharePoint write contract {case!r}")
+    validate_arguments(f"sharepoint.{case}", "application", arguments)
+    return request_information_sender(
+        sharepoint_write_target(client, case, arguments),
+        method=sharepoint_write_method(case),
+        configuration=sharepoint_write_configuration(arguments.get("etag")),
+        body=sharepoint_write_body(case, arguments),
+    )

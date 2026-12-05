@@ -10,6 +10,10 @@ All notable changes to this project are documented here.
 
 ### Added
 
+- Six opt-in SharePoint list, column, and item write actions in `microsoft365_sharepoint`,
+  with host approval and separate read-back. Item reads expose Graph ETags for
+  conditional item updates and deletes.
+
 - **Bounded-streaming small-file download.** `onedrive.download_files`/`sharepoint.download_files`
   now actually transfer bytes for files at or under the 2 MiB small-file budget
   (`download_range.SMALL_DOWNLOAD_BUDGET_BYTES`): authenticated metadata pins the item's

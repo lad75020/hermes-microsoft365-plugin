@@ -49,6 +49,7 @@ from __future__ import annotations
 
 import base64
 import binascii
+import math
 import re
 from dataclasses import dataclass
 from datetime import datetime
@@ -58,6 +59,7 @@ from .contract import (
     OPERATIONS,
     OPERATION_REGISTRY,
     SHAREPOINT_LIST_ACTIONS,
+    SHAREPOINT_WRITE_ACTIONS,
     TODO_TASK_WRITE_FIELDS,
     Settings,
     operation_status,
@@ -114,6 +116,8 @@ KINDS = frozenset(
         "enum",
         "media_type",
         "mapping",
+        "sharepoint_fields",
+        "choice_labels",
     }
 )
 
@@ -153,6 +157,16 @@ _TIME_ZONE_PATTERN = re.compile(r"^[A-Za-z][A-Za-z0-9 ._+\-/]{0,63}$")
 _ETAG_PATTERN = re.compile(r'^(?:W/)?"[\x21\x23-\x7e]{1,200}"$|^[A-Za-z0-9._~\-]{1,200}$')
 _BASE64_PATTERN = re.compile(r"^[A-Za-z0-9+/]*={0,2}$")
 _SELECT_PATTERN = re.compile(r"^[A-Za-z_][A-Za-z0-9_.]{0,63}$")
+SHAREPOINT_COLUMN_TYPES = ("text", "number", "boolean", "choice", "date_time")
+SHAREPOINT_COLUMN_METADATA = ("display_name", "description", "hidden", "indexed", "required",
+                              "enforce_unique_values")
+_MAX_SHAREPOINT_FIELDS = 50
+_MAX_SHAREPOINT_SCALARS = 100
+_MAX_SHAREPOINT_FIELD_LENGTH = 4000
+_MAX_CHOICE_LABEL_LENGTH = 255
+_SURROGATE_PATTERN = re.compile(r"[\ud800-\udfff]")
+_SHAREPOINT_ETAG = re.compile(r'(?:W/)?"[\x21\x23-\x7e]+"')
+
 _COLUMN_NAME = r"[A-Za-z_][A-Za-z0-9_]{0,63}"
 _ODATA_STRING = r"'(?:[^']|'')*'"
 _ODATA_LITERAL = rf"(?:{_ODATA_STRING}|-?[0-9]+(?:\.[0-9]+)?|true|false|null)"
@@ -637,12 +651,31 @@ def _build_contracts() -> dict[str, OperationArguments]:
     item_id = _spec("item_id", "identifier", required=True)
     top = _integer("top", 1, MAX_COLLECTION_ITEMS)
     projection = _spec("select", "select")
+    fields = _spec("fields", "sharepoint_fields", required=True)
+    etag = _spec("etag", "etag", required=True)
+    column_id = _spec("column_id", "identifier", required=True)
+    column_metadata = tuple(
+        _spec(name, "text" if name in {"display_name", "description"} else "boolean")
+        for name in SHAREPOINT_COLUMN_METADATA
+    )
     for action, properties in (
         ("list_sites", (_spec("query", "text"), top)),
         ("list_lists", (site_id, top)),
         ("list_columns", (site_id, list_id, top)),
         ("list_items", (site_id, list_id, top, _spec("filter", "text"), projection)),
         ("get_item", (site_id, list_id, item_id, projection)),
+        ("create_item", (site_id, list_id, fields)),
+        ("update_item", (site_id, list_id, item_id, etag, fields)),
+        ("delete_item", (site_id, list_id, item_id, etag)),
+        ("create_column", (
+            site_id, list_id, _spec("name", "identifier", max_length=64),
+            _spec("display_name", "text", required=True),
+            *column_metadata[1:],
+            _spec("column_type", "enum", values=SHAREPOINT_COLUMN_TYPES, required=True),
+            _spec("choices", "choice_labels"),
+        )),
+        ("update_column", (site_id, list_id, column_id, *column_metadata)),
+        ("create_list", (site_id, _spec("display_name", "text", required=True), _spec("description", "text"))),
     ):
         key = f"sharepoint.{action}"
         contracts[key] = OperationArguments(key=key, properties=properties)
@@ -1027,6 +1060,44 @@ def _validate_mapping(context: _Context, name: str, value: Any, spec: ArgumentSp
         )
 
 
+def _sharepoint_scalar(value: Any) -> bool:
+    if value is None or type(value) is bool:
+        return True
+    if type(value) is int:
+        return -(2**53 - 1) <= value <= 2**53 - 1
+    if type(value) is float:
+        return math.isfinite(value)
+    return (
+        type(value) is str and len(value) <= _MAX_SHAREPOINT_FIELD_LENGTH
+        and not _CONTROL_PATTERN.search(value)
+        and not _SURROGATE_PATTERN.search(value)
+    )
+
+
+def _validate_sharepoint_fields(context: _Context, name: str, value: Any, spec: ArgumentSpec) -> None:
+    del context, spec
+    if not isinstance(value, Mapping) or not 1 <= len(value) <= _MAX_SHAREPOINT_FIELDS:
+        _reject(f"{name} must be an object with 1 to {_MAX_SHAREPOINT_FIELDS} internal column names")
+    for field, entry in value.items():
+        if not isinstance(field, str) or not re.fullmatch(_COLUMN_NAME, field):
+            _reject(f"{name} must use bounded SharePoint internal column names")
+        scalars = entry if type(entry) is list else [entry]
+        if len(scalars) > _MAX_SHAREPOINT_SCALARS or not all(map(_sharepoint_scalar, scalars)):
+            _reject(f"{name} values must be bounded JSON scalars or flat arrays of scalars")
+
+
+def _validate_choice_labels(context: _Context, name: str, value: Any, spec: ArgumentSpec) -> None:
+    del context, spec
+    if type(value) is not list or not 1 <= len(value) <= _MAX_SHAREPOINT_SCALARS:
+        _reject(f"{name} must be a non-empty bounded list of choice labels")
+    if any(
+        type(label) is not str or not label.strip() or len(label) > _MAX_CHOICE_LABEL_LENGTH
+        or _ANY_CONTROL_PATTERN.search(label) or _SURROGATE_PATTERN.search(label)
+        for label in value
+    ) or len(set(value)) != len(value):
+        _reject(f"{name} must contain distinct non-blank choice labels without control characters")
+
+
 #: One validator per kind. Adding a kind to :data:`KINDS` without adding it here is a
 #: programming error, not a silently skipped check.
 _KIND_VALIDATORS: Mapping[str, Any] = {
@@ -1044,6 +1115,8 @@ _KIND_VALIDATORS: Mapping[str, Any] = {
     "enum": _validate_enum,
     "media_type": _validate_media_type,
     "mapping": _validate_mapping,
+    "sharepoint_fields": _validate_sharepoint_fields,
+    "choice_labels": _validate_choice_labels,
 }
 
 
@@ -1106,11 +1179,14 @@ def validate_arguments(key: str, mode: str, arguments: Mapping[str, Any]) -> Non
         _validate_arguments(context, ARGUMENT_CONTRACTS[key])
         if key in _SHAREPOINT_LIST_KEYS:
             _validate_sharepoint_list_arguments(context)
+        if key in _SHAREPOINT_WRITE_KEYS:
+            _validate_sharepoint_write_arguments(context)
     except _Failure as failure:
         raise GraphError("validation_error", f"microsoft365.{key}: {failure.detail}") from None
 
 
-_SHAREPOINT_LIST_KEYS = frozenset(f"sharepoint.{action}" for action in SHAREPOINT_LIST_ACTIONS)
+_SHAREPOINT_WRITE_KEYS = frozenset(f"sharepoint.{action}" for action in SHAREPOINT_WRITE_ACTIONS)
+_SHAREPOINT_LIST_KEYS = frozenset(f"sharepoint.{action}" for action in SHAREPOINT_LIST_ACTIONS) | _SHAREPOINT_WRITE_KEYS
 
 
 def _validate_sharepoint_list_arguments(context: _Context) -> None:
@@ -1121,7 +1197,7 @@ def _validate_sharepoint_list_arguments(context: _Context) -> None:
             _reject("query is required for delegated site search")
         if query is not None and (not query.strip() or _ANY_CONTROL_PATTERN.search(query)):
             _reject("query must be non-blank and free of control characters")
-    for name in ("site_id", "list_id", "item_id"):
+    for name in ("site_id", "list_id", "item_id", "column_id"):
         value = arguments.get(name)
         if value is not None and (value in {".", ".."} or any(char in value for char in "/\\%")):
             _reject(f"{name} must be a single Graph identifier")
@@ -1133,6 +1209,27 @@ def _validate_sharepoint_list_arguments(context: _Context) -> None:
         _ANY_CONTROL_PATTERN.search(expression) or not _LIST_ITEM_FILTER.fullmatch(expression)
     ):
         _reject("filter must be a single comparison or startswith on fields/<internal_name>")
+
+
+def _validate_sharepoint_write_arguments(context: _Context) -> None:
+    arguments = context.arguments
+    action = context.key.split(".")[1]
+    for name in ("site_id", "list_id", "item_id", "column_id", "display_name", "description"):
+        value = arguments.get(name)
+        if value is not None and (not value.strip() or _SURROGATE_PATTERN.search(value)):
+            _reject(f"{name} must be non-blank and valid Unicode")
+    if action in {"update_item", "delete_item"}:
+        etag = arguments["etag"]
+        if not _SHAREPOINT_ETAG.fullmatch(etag) or etag in {'"*"', 'W/"*"'}:
+            _reject("etag must be one concrete quoted SharePoint item ETag")
+    if action == "create_column":
+        name = arguments.get("name")
+        if name is not None and not re.fullmatch(_COLUMN_NAME, name):
+            _reject("name must be a SharePoint column internal name")
+        if ("choices" in arguments) != (arguments["column_type"] == "choice"):
+            _reject("choices is required for choice columns and is only accepted for that type")
+    if action == "update_column" and not any(name in arguments for name in SHAREPOINT_COLUMN_METADATA):
+        _reject("at least one supported column metadata property is required")
 
 
 def _check_bound_user(settings: Settings, key: str, arguments: Mapping[str, Any]) -> Rejection | None:
@@ -1265,6 +1362,10 @@ def operation_schema(key: str, *, mode: str | None = None) -> dict[str, Any]:
     if key in {"sharepoint.list_items", "sharepoint.get_item"}:
         properties["select"]["items"]["pattern"] = f"^{_COLUMN_NAME}$"
         properties["select"]["description"] = "SharePoint column internal names to expand."
+    if key in {"sharepoint.update_item", "sharepoint.delete_item"}:
+        properties["etag"]["description"] = "One concrete quoted ETag from get_item or list_items."
+    if key == "sharepoint.create_column":
+        properties["choices"]["description"] = "Required for choice columns and accepted only for that type."
     if key == "sharepoint.list_items":
         properties["filter"]["description"] = (
             "One OData comparison or startswith on fields/<internal_name>."
@@ -1299,6 +1400,24 @@ def _schema_for(spec: ArgumentSpec) -> dict[str, Any]:
         return {"type": "array", "items": items, "minItems": 1, "maxItems": spec.max_items}
     if spec.kind == "enum":
         return {"type": "string", "enum": list(spec.values)}
+    if spec.kind == "sharepoint_fields":
+        scalar = {
+            "type": ["string", "number", "boolean", "null"],
+            "maxLength": _MAX_SHAREPOINT_FIELD_LENGTH,
+        }
+        return {
+            "type": "object", "minProperties": 1, "maxProperties": _MAX_SHAREPOINT_FIELDS,
+            "propertyNames": {"pattern": f"^{_COLUMN_NAME}$"},
+            "additionalProperties": {"anyOf": [
+                scalar, {"type": "array", "maxItems": _MAX_SHAREPOINT_SCALARS, "items": scalar},
+            ]},
+        }
+    if spec.kind == "choice_labels":
+        return {
+            "type": "array", "minItems": 1, "maxItems": _MAX_SHAREPOINT_SCALARS,
+            "uniqueItems": True,
+            "items": {"type": "string", "minLength": 1, "maxLength": _MAX_CHOICE_LABEL_LENGTH},
+        }
     if spec.kind == "mapping":
         return {
             "type": "object",

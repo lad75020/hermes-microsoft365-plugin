@@ -151,30 +151,30 @@ def _declared_tags(expected_etag: Any) -> dict[str, str] | None:
 #: Marker for a declared value this module cannot compare field-by-field.
 _UNCOMPARABLE = object()
 
+# Explicit JSON null can be compared when the reader can distinguish it from a missing key.
+NULL_FIELD = object()
+
 
 def _comparable(value: Any) -> Any:
-    """Normalize a declared value into something comparable, or :data:`_UNCOMPARABLE`.
-
-    Scalars compare directly. A list or tuple compares element-wise, which is what a recipient
-    or attendee collection needs. Anything structured (a model object, a dict) is refused rather
-    than compared by identity, because ``object() == object()`` is false and would turn a real
-    match into a false incident.
-    """
-    if isinstance(value, (bool, str, int)):
+    """Normalize scalar values and flat arrays without comparing model objects by identity."""
+    scalar_types = (bool, str, int, float)
+    if value is NULL_FIELD or isinstance(value, scalar_types):
         return value
-    if isinstance(value, (list, tuple)):
-        entries = []
-        for entry in value:
-            if not isinstance(entry, (bool, str, int)):
-                return _UNCOMPARABLE
-            entries.append(entry)
-        return tuple(entries)
+    if isinstance(value, (list, tuple)) and all(
+        entry is None or isinstance(entry, scalar_types) for entry in value
+    ):
+        return tuple(value)
     return _UNCOMPARABLE
 
 
 def _same(observed: Any, expected: Any) -> bool:
     if isinstance(expected, tuple):
-        return isinstance(observed, tuple) and observed == expected
+        return (
+            isinstance(observed, tuple) and len(observed) == len(expected)
+            and all(_same(left, right) for left, right in zip(observed, expected))
+        )
+    if isinstance(observed, bool) != isinstance(expected, bool):
+        return False
     return observed == expected
 
 
@@ -389,15 +389,15 @@ def compare_fields(
     if identity_field:
         observed[identity_field] = identity
 
-    for name, value in declared.items():
-        if not _same(observed.get(name), value):
-            return Reconciliation(
-                MISMATCHED,
-                reason=f"{name}_differs_from_what_was_written",
-                expected=declared,
-                observed=observed,
-                compared=tuple(declared),
-            )
+    mismatches = [name for name, value in declared.items() if not _same(observed.get(name), value)]
+    if mismatches:
+        return Reconciliation(
+            MISMATCHED,
+            reason=f"{mismatches[0]}_differs_from_what_was_written",
+            expected=declared,
+            observed=observed,
+            compared=tuple(declared),
+        )
     return Reconciliation(
         CONFIRMED, expected=declared, observed=observed, compared=tuple(declared)
     )

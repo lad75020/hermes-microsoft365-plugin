@@ -7,6 +7,7 @@ EXPECTED_OPERATIONS = {
     "sharepoint": (
         "search", "read", "download_files", "upload_files",
         "list_sites", "list_lists", "list_columns", "list_items", "get_item",
+        "create_item", "update_item", "delete_item", "create_column", "update_column", "create_list",
     ),
     "onedrive": ("search", "read", "download_files", "upload_files"),
     "calendar": ("search", "create_events", "update_events"),
@@ -39,6 +40,8 @@ PROMOTED_WRITES = frozenset(
         "outlook.create_draft", "outlook.send",
         "calendar.create_events", "calendar.update_events",
         "sharepoint.upload_files", "onedrive.upload_files",
+        "sharepoint.create_item", "sharepoint.update_item", "sharepoint.delete_item",
+        "sharepoint.create_column", "sharepoint.update_column", "sharepoint.create_list",
         "teams.send_messages", "teams.send_chat_message",
         "todo.create_tasks", "todo.update_tasks",
         "planner.create_tasks", "planner.update_tasks",
@@ -56,6 +59,10 @@ MESSAGING_OPERATIONS = frozenset(
 #: with a contract case per row (WP7).
 DRIVE_OPERATIONS = frozenset(
     {"sharepoint.search", "sharepoint.read", "sharepoint.download_files", "sharepoint.upload_files",
+     "sharepoint.list_sites", "sharepoint.list_lists", "sharepoint.list_columns",
+     "sharepoint.list_items", "sharepoint.get_item",
+     "sharepoint.create_item", "sharepoint.update_item", "sharepoint.delete_item",
+     "sharepoint.create_column", "sharepoint.update_column", "sharepoint.create_list",
      "onedrive.search", "onedrive.read", "onedrive.download_files", "onedrive.upload_files"}
 )
 

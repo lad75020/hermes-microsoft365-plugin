@@ -5,10 +5,13 @@ from dataclasses import dataclass, field
 from typing import Any, Mapping
 
 SHAREPOINT_LIST_ACTIONS = ("list_sites", "list_lists", "list_columns", "list_items", "get_item")
+SHAREPOINT_ITEM_WRITE_ACTIONS = ("create_item", "update_item", "delete_item")
+SHAREPOINT_SCHEMA_WRITE_ACTIONS = ("create_column", "update_column", "create_list")
+SHAREPOINT_WRITE_ACTIONS = SHAREPOINT_ITEM_WRITE_ACTIONS + SHAREPOINT_SCHEMA_WRITE_ACTIONS
 
 OPERATIONS = {
     "outlook": ("search", "read", "create_draft", "send"),
-    "sharepoint": ("search", "read", "download_files", "upload_files", *SHAREPOINT_LIST_ACTIONS),
+    "sharepoint": ("search", "read", "download_files", "upload_files", *SHAREPOINT_LIST_ACTIONS, *SHAREPOINT_WRITE_ACTIONS),
     "onedrive": ("search", "read", "download_files", "upload_files"),
     "calendar": ("search", "create_events", "update_events"),
     "teams": ("list_teams", "list_channels", "search_messages", "send_messages", "list_chats", "read_chat_messages", "send_chat_message"),
@@ -19,6 +22,7 @@ WRITE_OPERATIONS = frozenset(
     {
         "create_draft", "send", "upload_files", "create_events", "update_events",
         "send_messages", "send_chat_message", "create_tasks", "update_tasks",
+        *SHAREPOINT_WRITE_ACTIONS,
     }
 )
 
@@ -873,6 +877,7 @@ EXECUTABLE_OPERATIONS: tuple[str, ...] = (
     "calendar.create_events",
     "calendar.update_events",
     "sharepoint.upload_files",
+    *(f"sharepoint.{action}" for action in SHAREPOINT_WRITE_ACTIONS),
     "onedrive.upload_files",
     "teams.send_messages",
     "teams.send_chat_message",
@@ -1091,8 +1096,37 @@ DRIVE_ENDPOINTS += tuple(
 )
 
 
+_SHAREPOINT_WRITE_ENDPOINTS = (
+    ("create_item", "POST", "/items", ("site_id", "list_id"), "listitem-create"),
+    ("update_item", "PATCH", "/items/{item_id}/fields", ("site_id", "list_id", "item_id"), "listitem-update"),
+    ("delete_item", "DELETE", "/items/{item_id}", ("site_id", "list_id", "item_id"), "listitem-delete"),
+    ("create_column", "POST", "/columns", ("site_id", "list_id"), "list-post-columns"),
+    ("update_column", "PATCH", "/columns/{column_id}", ("site_id", "list_id", "column_id"), "columndefinition-update"),
+    ("create_list", "POST", "", ("site_id",), "list-create"),
+)
+
+DRIVE_ENDPOINTS += tuple(
+    DriveEndpoint(
+        service="sharepoint",
+        operation=action,
+        method=method,
+        path_template="/sites/{site_id}/lists" + ("/{list_id}" if suffix else "") + suffix,
+        container="list" if suffix else "site",
+        path_identifiers=identifiers,
+        application_permissions=(
+            ("Sites.ReadWrite.All",) if action in SHAREPOINT_ITEM_WRITE_ACTIONS else ("Sites.Manage.All",)
+        ),
+        contract_call="build_sharepoint_write_request_information",
+        contract_case=action,
+        required_headers=("If-Match",) if action in {"update_item", "delete_item"} else (),
+        documentation_page=f"https://learn.microsoft.com/en-us/graph/api/{page}",
+    )
+    for action, method, suffix, identifiers, page in _SHAREPOINT_WRITE_ENDPOINTS
+)
+
+
 DRIVE_OPERATIONS: tuple[str, ...] = (
-    *(f"sharepoint.{action}" for action in SHAREPOINT_LIST_ACTIONS),
+    *(f"sharepoint.{action}" for action in SHAREPOINT_LIST_ACTIONS + SHAREPOINT_WRITE_ACTIONS),
     "sharepoint.search",
     "sharepoint.read",
     "sharepoint.download_files",
@@ -1259,6 +1293,8 @@ _DELEGATED_SCOPES: dict[str, tuple[str, ...]] = {
     "sharepoint.list_columns": ("Sites.Read.All",),
     "sharepoint.list_items": ("Sites.Read.All",),
     "sharepoint.get_item": ("Sites.Read.All",),
+    **{f"sharepoint.{action}": ("Sites.ReadWrite.All",) for action in SHAREPOINT_ITEM_WRITE_ACTIONS},
+    **{f"sharepoint.{action}": ("Sites.Manage.All",) for action in SHAREPOINT_SCHEMA_WRITE_ACTIONS},
     "onedrive.search": ("Files.Read.All",),
     "onedrive.read": ("Files.Read.All",),
     "onedrive.download_files": ("Files.Read.All",),
@@ -1621,8 +1657,7 @@ def _messaging_definition(key: str) -> OperationDefinition:
 def _drive_definition(key: str) -> OperationDefinition:
     """Registry entry of a SharePoint or OneDrive operation (WP7).
 
-    File actions and SharePoint site and list reads use the same executable
-    inventory. Upload approval goes through the ``pre_tool_call`` hook.
+    File and list operations use the same executable inventory and write approval hook.
     """
     return _endpoint_backed_definition(
         service=key.split(".", 1)[0],

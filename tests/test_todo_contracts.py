@@ -58,6 +58,8 @@ PROMOTED_WRITES = frozenset(
     {
         "outlook.create_draft", "outlook.send", "calendar.create_events", "calendar.update_events",
         "sharepoint.upload_files", "onedrive.upload_files",
+        "sharepoint.create_item", "sharepoint.update_item", "sharepoint.delete_item",
+        "sharepoint.create_column", "sharepoint.update_column", "sharepoint.create_list",
         "todo.create_tasks", "todo.update_tasks", "planner.create_tasks", "planner.update_tasks",
         "teams.send_messages", "teams.send_chat_message",
     }

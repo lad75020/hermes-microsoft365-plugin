@@ -1427,6 +1427,8 @@ EXECUTABLE_OPERATIONS = frozenset(
         "todo.list_task_lists", "todo.search", "todo.read",
         "planner.list_plans", "planner.list_buckets", "planner.list_tasks", "planner.read",
         OUTLOOK_CREATE_DRAFT, OUTLOOK_SEND, "sharepoint.upload_files", "onedrive.upload_files",
+        "sharepoint.create_item", "sharepoint.update_item", "sharepoint.delete_item",
+        "sharepoint.create_column", "sharepoint.update_column", "sharepoint.create_list",
         CALENDAR_CREATE_EVENTS, CALENDAR_UPDATE_EVENTS,
         "todo.create_tasks", "todo.update_tasks", "planner.create_tasks", "planner.update_tasks",
         "teams.send_messages", "teams.send_chat_message",
@@ -1628,8 +1630,8 @@ def test_known_limitations_records_the_milestone_state():
 
     for key in sorted(IMPLEMENTED_OPERATIONS):
         assert key.split(".", 1)[1] in text or key in text, key
-    assert "All twelve writes are executable" in text
-    assert "approved by the host before dispatch" in text
+    assert "Writes are executable only in supported authentication modes" in text
+    assert "goes through host approval before dispatch" in text
     assert "final arguments" in text
     assert "Search handlers and the four SharePoint site and list collection handlers" in text
     # and that a list-valued PATCH field was unimplemented everywhere

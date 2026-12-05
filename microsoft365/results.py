@@ -184,16 +184,19 @@ def normalize_result(
                         output["type"] = facet
                 if value.choice is not None and value.choice.choices is not None:
                     output["choices"] = recurse(value.choice.choices, field_values=True)
-        fields = getattr(value, "fields", None)
-        if fields is not None:
+        if type(value).__name__ == "ListItem":
             from msgraph.generated.models.list_item import ListItem
 
             if isinstance(value, ListItem):
-                field_values = dict(fields.additional_data or {})
-                if fields.id is not None:
-                    field_values.setdefault("id", fields.id)
-                # The collection's row budget does not limit the columns of a row.
-                output["fields"] = recurse(field_values, field_values=True)
+                etag = value.e_tag or (value.additional_data or {}).get("@odata.etag")
+                if isinstance(etag, str) and etag:
+                    output["etag"] = recurse(etag)
+                if value.fields is not None:
+                    field_values = dict(value.fields.additional_data or {})
+                    if value.fields.id is not None:
+                        field_values.setdefault("id", value.fields.id)
+                    # The collection's row budget does not limit the columns of a row.
+                    output["fields"] = recurse(field_values, field_values=True)
         if hasattr(value, "additional_data"):
             output["additional_data"] = recurse(getattr(value, "additional_data") or {})
         if output:

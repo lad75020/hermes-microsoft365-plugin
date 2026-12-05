@@ -180,6 +180,9 @@ def _minimal_payload(key: str):
     contacts a service, so no real identifier is needed.
     """
     user, drive = "user@example.com", "drive-1"
+    site = {"site_id": "site-1"}
+    sharepoint_list = {**site, "list_id": "list-1"}
+    item = {**sharepoint_list, "item_id": "42", "etag": '"version-1"'}
     payloads = {
         "outlook.create_draft": {
             "action": "create_draft", "user_id": user, "subject": "s",
@@ -199,6 +202,16 @@ def _minimal_payload(key: str):
             "action": "upload_files", "drive_id": drive, "item_path": "a/b.txt",
             "content_base64": "aGk=",
         },
+        "sharepoint.create_item": {"action": "create_item", **sharepoint_list, "fields": {"Title": "A"}},
+        "sharepoint.update_item": {"action": "update_item", **item, "fields": {"Title": "B"}},
+        "sharepoint.delete_item": {"action": "delete_item", **item},
+        "sharepoint.create_column": {
+            "action": "create_column", **sharepoint_list, "column_type": "text", "display_name": "A",
+        },
+        "sharepoint.update_column": {
+            "action": "update_column", **sharepoint_list, "column_id": "col-1", "hidden": False,
+        },
+        "sharepoint.create_list": {"action": "create_list", **site, "display_name": "A"},
         "onedrive.upload_files": {
             "action": "upload_files", "drive_id": drive, "item_path": "a/b.txt",
             "content_base64": "aGk=",

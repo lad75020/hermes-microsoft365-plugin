@@ -62,14 +62,14 @@ The manifest declares the union of the default and maximum configured registrati
 The administrative registry retains all operations:
 
 - Outlook: `search`, `read`, `create_draft`, `send`
-- SharePoint: `search`, `read`, `download_files`, `upload_files`, `list_sites`, `list_lists`, `list_columns`, `list_items`, `get_item`
+- SharePoint: `search`, `read`, `download_files`, `upload_files`, `list_sites`, `list_lists`, `list_columns`, `list_items`, `get_item`, `create_item`, `update_item`, `delete_item`, `create_column`, `update_column`, `create_list`
 - OneDrive: `search`, `read`, `download_files`, `upload_files`
 - Calendar: `search`, `create_events`, `update_events`
 - Teams Graph: `list_teams`, `list_channels`, `search_messages`, `send_messages`, `list_chats`, `read_chat_messages`, `send_chat_message`
 - Microsoft To Do: `list_task_lists`, `search`, `read`, `create_tasks`, `update_tasks`
 - Planner: `list_plans`, `list_buckets`, `list_tasks`, `read`, `create_tasks`, `update_tasks`
 
-The registry records authentication support, implementation state, permissions, and write approval requirements per operation. All twelve writes are executable in the authentication modes whose permission record can carry them -- the Teams sends and the To Do writes are delegated-only -- and every write call is approved by the host before dispatch. Unsupported or not-yet-verified combinations are reported rather than deleted or silently promoted into active schemas.
+The registry records authentication support, implementation state, permissions, and write approval requirements per operation. Writes are executable only in supported authentication modes: Teams sends and To Do writes are delegated-only. Every write goes through host approval before dispatch. Unsupported or not-yet-verified combinations stay out of active schemas.
 
 `calendar.create_events` supports the optional `transaction_id` argument. It is sent as Graph's
 `transactionId`, so a caller can make retries of the same create operation deduplicable.
@@ -78,7 +78,7 @@ The registry records authentication support, implementation state, permissions, 
 
 Enable each action you need under `capabilities.sharepoint`. The service-wide
 setting `capabilities.sharepoint: true` enables every SharePoint capability,
-including uploads.
+including uploads and list writes.
 
 | Action | Arguments |
 |---|---|
@@ -90,11 +90,70 @@ including uploads.
 
 The four collection actions accept `top` from 1 to 100 (default 50) as a local
 result limit. Both item actions expand `fields` and return custom column values
-under that key, with the plugin's usual result bounds and redaction.
+under that key, with the plugin's usual result bounds and redaction. Each item
+also includes an `etag` when Graph supplies one.
 
 These actions use the `Sites.Read.All` application role or delegated scope.
 SharePoint site search does not support `Sites.Selected`. Site discovery returns
 a bounded result from the chosen Graph route. See the [permission notes](microsoft365/references/graph-permissions.md#sharepoint-site-and-list-reads).
+
+### SharePoint list writes
+
+Enable individual writes in the SharePoint capability map. Each call goes through Hermes host approval.
+
+```yaml
+capabilities:
+  sharepoint:
+    get_item: true
+    create_item: true
+    update_item: true
+    delete_item: true
+    create_column: true
+    update_column: true
+    create_list: true
+```
+
+| Action | Required inputs | Optional inputs | Graph permission |
+|---|---|---|---|
+| `create_item` | `site_id`, `list_id`, `fields` | | `Sites.ReadWrite.All` |
+| `update_item` | `site_id`, `list_id`, `item_id`, `etag`, `fields` | | `Sites.ReadWrite.All` |
+| `delete_item` | `site_id`, `list_id`, `item_id`, `etag` | | `Sites.ReadWrite.All` |
+| `create_column` | `site_id`, `list_id`, `display_name`, `column_type`, and `choices` for choice columns | Internal `name` and column metadata below | `Sites.Manage.All` |
+| `update_column` | `site_id`, `list_id`, `column_id`, and at least one column metadata property | | `Sites.Manage.All` |
+| `create_list` | `site_id`, `display_name` | `description` | `Sites.Manage.All` |
+
+Permissions apply to both application roles and delegated work or school scopes.
+Use the exact quoted `etag` from `get_item` or `list_items` for each item update
+or deletion. Graph can reject a stale ETag with HTTP 412.
+
+`fields` maps up to 50 internal column names to JSON scalars or flat arrays of
+up to 100 scalars. Names are up to 64 characters, start with an ASCII letter or underscore,
+and contain only ASCII letters, digits and underscores. Text values are bounded
+to 4,000 characters, and integers to the JSON safe-integer range. Graph applies the
+list's field rules and decides whether it accepts an array or null for a column.
+
+Column creation supports `text`, `number`, `boolean`, `choice`, and `date_time`.
+Choice columns require a nonempty array of unique labels. Supported column metadata
+is `display_name`, `description`, `hidden`, `indexed`, `required`, and
+`enforce_unique_values`. Column updates accept metadata only. List creation uses
+the `genericList` template. Add custom columns in separately approved `create_column` calls.
+
+Example arguments for `microsoft365_sharepoint`. Each line is a separate call.
+
+```jsonl
+{"action":"create_list","site_id":"site-id","display_name":"Projects"}
+{"action":"create_column","site_id":"site-id","list_id":"list-id","name":"Stage","display_name":"Stage","column_type":"choice","choices":["Open","Closed"]}
+{"action":"update_column","site_id":"site-id","list_id":"list-id","column_id":"column-id","description":"Current phase"}
+{"action":"create_item","site_id":"site-id","list_id":"list-id","fields":{"Title":"Launch","Stage":"Open"}}
+{"action":"update_item","site_id":"site-id","list_id":"list-id","item_id":"42","etag":"\"{item-guid},7\"","fields":{"Stage":"Closed"}}
+{"action":"delete_item","site_id":"site-id","list_id":"list-id","item_id":"42","etag":"\"{item-guid},8\""}
+```
+
+A successful mutation is followed by a separate GET of the exact resource. The
+`reconciliation` envelope reports `confirmed`, `mismatched`, or `unverified`
+and names the comparisons made. Delete confirmation requires a 204 from the delete
+and a 404 from the subsequent item GET. A failed or inconclusive read-back never
+replays the write. Tenant behavior remains unverified. See the [permission notes](microsoft365/references/graph-permissions.md#sharepoint-list-writes).
 
 ## Verification boundary
 

@@ -216,3 +216,18 @@ verification recorded as `not_tested`.
 Site search requires a nonblank query and does not support `Sites.Selected`.
 Delegated site discovery always uses search. The plugin sends the supplied
 query as search text and makes no all-geographies coverage claim.
+
+## SharePoint list writes
+
+Each action is opt-in and requires Hermes host approval. The documented Graph permissions apply to application roles and delegated work or school scopes. Application roles require administrator consent. Delegated calls also depend on the signed-in user's access and the tenant's consent policy.
+
+| Action | Application role | Delegated scope | Microsoft Graph reference |
+|---|---|---|---|
+| `sharepoint.create_item` | `Sites.ReadWrite.All` | `Sites.ReadWrite.All` | [Create an item](https://learn.microsoft.com/en-us/graph/api/listitem-create) |
+| `sharepoint.update_item` | `Sites.ReadWrite.All` | `Sites.ReadWrite.All` | [Update item fields](https://learn.microsoft.com/en-us/graph/api/listitem-update) |
+| `sharepoint.delete_item` | `Sites.ReadWrite.All` | `Sites.ReadWrite.All` | [Delete an item](https://learn.microsoft.com/en-us/graph/api/listitem-delete) |
+| `sharepoint.create_column` | `Sites.Manage.All` | `Sites.Manage.All` | [Create a list column](https://learn.microsoft.com/en-us/graph/api/list-post-columns) |
+| `sharepoint.update_column` | `Sites.Manage.All` | `Sites.Manage.All` | [Update a list column](https://learn.microsoft.com/en-us/graph/api/columndefinition-update) |
+| `sharepoint.create_list` | `Sites.Manage.All` | `Sites.Manage.All` | [Create a list](https://learn.microsoft.com/en-us/graph/api/list-create) |
+
+These are broad site permissions. Enabling selected capabilities limits what the plugin exposes. The permission claims are `documented_not_verified`, and tenant verification is `not_tested`. The plugin attempts verification with the same authenticated client. Graph may still refuse the read-back, which yields an `unverified` verdict.

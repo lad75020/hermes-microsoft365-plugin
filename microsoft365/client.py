@@ -7,12 +7,46 @@ credential) is chained as ``__cause__`` and is not part of the message.
 """
 from __future__ import annotations
 
-from .contract import Settings, delegated_scopes
+from .contract import SHAREPOINT_WRITE_ACTIONS, Settings, delegated_scopes
 from .errors import MESSAGES, GraphError
 from .preflight import SECRET_ENV_NAME
 
 GRAPH_DEFAULT_SCOPE = "https://graph.microsoft.com/.default"
 DELEGATED_CACHE_NAME = "hermes-microsoft365"
+
+
+def _graph_sdk_client(settings: Settings, credentials, scopes):
+    from msgraph import GraphServiceClient
+
+    if not settings.selected("sharepoint").intersection(SHAREPOINT_WRITE_ACTIONS):
+        return GraphServiceClient(credentials=credentials, scopes=scopes)
+
+    from kiota_authentication_azure.azure_identity_authentication_provider import (
+        AzureIdentityAuthenticationProvider,
+    )
+    from kiota_http.middleware.options.retry_handler_option import RetryHandlerOption
+    from msgraph.graph_request_adapter import GraphRequestAdapter
+
+    class SingleRequestGraphAdapter(GraphRequestAdapter):
+        @staticmethod
+        def _exact_request(request_info):
+            option = request_info.request_options.get(RetryHandlerOption.get_key())
+            return option is not None and option.max_retry == 0
+
+        def set_base_url_for_request_information(self, request_info):
+            super().set_base_url_for_request_information(request_info)
+            if self._exact_request(request_info):
+                # Generated Graph templates already supply the slash before the resource.
+                request_info.path_parameters["baseurl"] = self.base_url.rstrip("/")
+
+        async def retry_cae_response_if_required(self, response, request_info, claims):
+            # Kiota's claims challenge runs outside its RetryHandler middleware.
+            if self._exact_request(request_info):
+                return response
+            return await super().retry_cae_response_if_required(response, request_info, claims)
+
+    provider = AzureIdentityAuthenticationProvider(credentials, scopes=scopes)
+    return GraphServiceClient(request_adapter=SingleRequestGraphAdapter(provider))
 
 
 def _delegated_client(settings: Settings):
@@ -29,7 +63,6 @@ def _delegated_client(settings: Settings):
     if not scopes:
         raise _failure("configuration_error")
     from azure.identity import DeviceCodeCredential, TokenCachePersistenceOptions
-    from msgraph import GraphServiceClient
 
     try:
         cache = TokenCachePersistenceOptions(
@@ -41,7 +74,7 @@ def _delegated_client(settings: Settings):
             client_id=settings.client_id,
             cache_persistence_options=cache,
         )
-        return GraphServiceClient(credentials=credential, scopes=list(scopes))
+        return _graph_sdk_client(settings, credential, list(scopes))
     except GraphError:
         raise
     except Exception as exc:
@@ -78,7 +111,6 @@ def create_graph_client(settings: Settings):
         raise _failure("authentication_required")
 
     from azure.identity import ClientSecretCredential
-    from msgraph import GraphServiceClient
 
     try:
         credential = ClientSecretCredential(
@@ -93,7 +125,7 @@ def create_graph_client(settings: Settings):
         raise _failure("authentication_required", exc)
 
     try:
-        return GraphServiceClient(credentials=credential, scopes=[GRAPH_DEFAULT_SCOPE])
+        return _graph_sdk_client(settings, credential, [GRAPH_DEFAULT_SCOPE])
     except GraphError:
         raise
     except Exception as exc:

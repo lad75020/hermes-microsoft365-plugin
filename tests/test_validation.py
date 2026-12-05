@@ -84,6 +84,26 @@ VALID_PAYLOADS: dict[str, dict] = {
         "filter": "fields/Status eq 'Active'", "select": ["Title", "Status"], "top": 5,
     },
     "sharepoint.get_item": {"action": "get_item", "site_id": "site-id", "list_id": "list-id", "item_id": "42"},
+    "sharepoint.create_item": {
+        "action": "create_item", "site_id": "site-id", "list_id": "list-id", "fields": {"Title": "A"},
+    },
+    "sharepoint.update_item": {
+        "action": "update_item", "site_id": "site-id", "list_id": "list-id", "item_id": "42",
+        "etag": '"version-1"', "fields": {"Title": "B"},
+    },
+    "sharepoint.delete_item": {
+        "action": "delete_item", "site_id": "site-id", "list_id": "list-id", "item_id": "42",
+        "etag": '"version-1"',
+    },
+    "sharepoint.create_column": {
+        "action": "create_column", "site_id": "site-id", "list_id": "list-id",
+        "column_type": "text", "display_name": "A",
+    },
+    "sharepoint.update_column": {
+        "action": "update_column", "site_id": "site-id", "list_id": "list-id",
+        "column_id": "column-id", "hidden": False,
+    },
+    "sharepoint.create_list": {"action": "create_list", "site_id": "site-id", "display_name": "A"},
     "sharepoint.download_files": {"action": "download_files", "drive_id": DRIVE, "item_path": "docs/a.txt"},
     "sharepoint.upload_files": {
         "action": "upload_files",
@@ -408,6 +428,12 @@ def test_application_roles_are_pinned_per_operation():
         "sharepoint.list_columns": ("Sites.Read.All",),
         "sharepoint.list_items": ("Sites.Read.All",),
         "sharepoint.get_item": ("Sites.Read.All",),
+        "sharepoint.create_item": ("Sites.ReadWrite.All",),
+        "sharepoint.update_item": ("Sites.ReadWrite.All",),
+        "sharepoint.delete_item": ("Sites.ReadWrite.All",),
+        "sharepoint.create_column": ("Sites.Manage.All",),
+        "sharepoint.update_column": ("Sites.Manage.All",),
+        "sharepoint.create_list": ("Sites.Manage.All",),
         "sharepoint.download_files": ("Files.Read.All",),
         "sharepoint.upload_files": ("Files.ReadWrite.All",),
         "onedrive.search": ("Files.Read.All",),
@@ -453,6 +479,12 @@ def test_delegated_scopes_are_recorded_independently_of_the_application_roles():
         "sharepoint.list_columns": ("Sites.Read.All",),
         "sharepoint.list_items": ("Sites.Read.All",),
         "sharepoint.get_item": ("Sites.Read.All",),
+        "sharepoint.create_item": ("Sites.ReadWrite.All",),
+        "sharepoint.update_item": ("Sites.ReadWrite.All",),
+        "sharepoint.delete_item": ("Sites.ReadWrite.All",),
+        "sharepoint.create_column": ("Sites.Manage.All",),
+        "sharepoint.update_column": ("Sites.Manage.All",),
+        "sharepoint.create_list": ("Sites.Manage.All",),
         "sharepoint.download_files": ("Files.Read.All",),
         "sharepoint.upload_files": ("Files.ReadWrite.All",),
         "onedrive.search": ("Files.Read.All",),
@@ -650,7 +682,7 @@ def test_every_implemented_operation_is_registered_and_the_executable_set_is_the
     from microsoft365.contract import EXECUTABLE_OPERATIONS, OPERATION_REGISTRY
     from microsoft365.registration import HANDLER_TABLE
 
-    assert len(OPERATION_REGISTRY) == 38
+    assert len(OPERATION_REGISTRY) == 44
     writes = {key for key, definition in OPERATION_REGISTRY.items() if definition.write}
     assert set(EXECUTABLE_OPERATIONS) == set(EXECUTABLE_READS) | writes
     # `teams.search_messages` is a POST that is not a write and stays out of the surface.
@@ -678,6 +710,7 @@ def test_every_implemented_operation_is_registered_and_the_executable_set_is_the
                 "update_events",
                 "send_messages",
                 "send_chat_message",
+                "create_item", "update_item", "delete_item", "create_column", "update_column", "create_list",
                 "create_tasks",
                 "update_tasks",
             }
@@ -1177,6 +1210,8 @@ EXECUTABLE_READS = frozenset(
 PROMOTED_WRITES = frozenset(
     {
         "outlook.create_draft", "outlook.send", "sharepoint.upload_files", "onedrive.upload_files",
+        "sharepoint.create_item", "sharepoint.update_item", "sharepoint.delete_item",
+        "sharepoint.create_column", "sharepoint.update_column", "sharepoint.create_list",
         "calendar.create_events", "calendar.update_events",
         "todo.create_tasks", "todo.update_tasks", "planner.create_tasks", "planner.update_tasks",
         "teams.send_messages", "teams.send_chat_message",

@@ -22,7 +22,7 @@ import pytest
 
 from microsoft365 import handlers
 from microsoft365.handlers import calendar, files, outlook, planner, sharepoint, teams, todo
-from microsoft365.validation import ARGUMENT_CONTRACTS
+from microsoft365.validation import ARGUMENT_CONTRACTS, SHAREPOINT_COLUMN_METADATA
 
 HANDLER_MODULES = (calendar, files, outlook, planner, sharepoint, teams, todo)
 
@@ -103,9 +103,8 @@ def test_every_handler_argument_is_declared_by_its_contract():
         assert_declared_arguments(operation, function)
 
 
-#: The operations whose write is confirmed by a re-read. Reviewed list: the confirmation lives
-#: in a per-handler or shared helper, so it is asserted both ways below.
-CONFIRMABLE_WRITES = {
+#: The operations that expose a read-back opt-out.
+WRITES_WITH_VERIFY_OPT_OUT = {
     "outlook.create_draft": outlook,
     "calendar.create_events": calendar,
     "sharepoint.upload_files": files,
@@ -115,7 +114,7 @@ CONFIRMABLE_WRITES = {
 
 def test_every_confirmable_write_declares_the_verify_opt_out():
     """A handler that honours ``verify`` must publish it, or the documented opt-out is refused."""
-    for operation, module in CONFIRMABLE_WRITES.items():
+    for operation, module in WRITES_WITH_VERIFY_OPT_OUT.items():
         declared = {spec.name for spec in ARGUMENT_CONTRACTS[operation].properties}
         assert "verify" in declared, f"{operation} honours verify but does not declare it"
         assert "verify" in inspect.getsource(module), (
@@ -126,9 +125,9 @@ def test_every_confirmable_write_declares_the_verify_opt_out():
 def test_the_confirmable_write_list_still_covers_every_module_that_reads_verify():
     """A module that reads ``verify`` must have all its writes on the reviewed list."""
     reading_modules = {
-        module for module in HANDLER_MODULES if "verify" in inspect.getsource(module)
+        module for module in HANDLER_MODULES if re.search(r'''["']verify["']''', inspect.getsource(module))
     }
-    listed_modules = set(CONFIRMABLE_WRITES.values())
+    listed_modules = set(WRITES_WITH_VERIFY_OPT_OUT.values())
     assert reading_modules <= listed_modules, (
         f"these modules read verify but no write of theirs is listed: "
         f"{sorted(m.__name__ for m in reading_modules - listed_modules)}"
@@ -173,7 +172,12 @@ def test_no_contract_declares_an_argument_no_handler_reads_for_a_write():
             # the behavioural arguments are worth asserting a reader for.
             if spec.name in {"action", "user_id", "drive_id", "item_id", "item_path", "chat_id"}:
                 continue
-            assert spec.name in module_source, (
+            metadata_read_by_name = (
+                key in {"sharepoint.create_column", "sharepoint.update_column"}
+                and spec.name in SHAREPOINT_COLUMN_METADATA
+                and "SHAREPOINT_COLUMN_METADATA" in inspect.getsource(sharepoint)
+            )
+            assert spec.name in module_source or metadata_read_by_name, (
                 f"{key} declares {spec.name}, which no handler mentions"
             )
 
@@ -222,6 +226,8 @@ _EXECUTABLE_WRITES = frozenset(
         "outlook.create_draft",
         "outlook.send",
         "sharepoint.upload_files",
+        "sharepoint.create_item", "sharepoint.update_item", "sharepoint.delete_item",
+        "sharepoint.create_column", "sharepoint.update_column", "sharepoint.create_list",
         "onedrive.upload_files",
     }
 )
