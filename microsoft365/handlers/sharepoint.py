@@ -1,7 +1,9 @@
 """SharePoint site discovery and opt-in list mutations."""
 from __future__ import annotations
 
+import re
 from datetime import datetime
+from decimal import Decimal
 from typing import Mapping
 from uuid import UUID
 
@@ -130,7 +132,33 @@ def _verify_delete(builder, adapter, item_id):
     return Reconciliation(UNVERIFIED, reason="the_read_did_not_return_the_requested_item")
 
 
-def _field_value(item, name):
+# Only plain decimal notation: no padding, exponents, whitespace, or leading plus.
+_CANONICAL_NUMBER = re.compile(r"-?(?:0|[1-9][0-9]*)(?:\.[0-9]+)?")
+
+
+def _normalize_readback(value, written):
+    """Use the written representation only after typed readback proves equivalence."""
+    if isinstance(value, list) and isinstance(written, list) and len(value) == len(written):
+        return [_normalize_readback(observed, expected) for observed, expected in zip(value, written)]
+    if isinstance(written, str):
+        if isinstance(value, UUID) and str(value) == written.lower():
+            return written
+        if isinstance(value, datetime) and value.utcoffset() is not None and "T" in written:
+            try:
+                instant = datetime.fromisoformat(written)
+            except ValueError:
+                instant = None
+            if instant is not None and instant == value:
+                return written
+        # Never coerce between two text values or treat bool as a number. Decimal
+        # comparison avoids rounding the written text to the observed float first.
+        if type(value) in {int, float} and _CANONICAL_NUMBER.fullmatch(written):
+            if Decimal(written) == Decimal(str(value)):
+                return written
+    return normalize_result(value, _field_values=True) if isinstance(value, (list, datetime, UUID)) else value
+
+
+def _field_value(item, name, written):
     fields = getattr(item, "fields", None)
     if fields is None:
         return None
@@ -138,9 +166,7 @@ def _field_value(item, name):
     if name not in data:
         return fields.id if name == "id" else None
     value = data[name]
-    if value is None:
-        return NULL_FIELD
-    return normalize_result(value, _field_values=True) if isinstance(value, (list, datetime, UUID)) else value
+    return NULL_FIELD if value is None else _normalize_readback(value, written)
 
 
 _COLUMN_SELECT_NAMES = {
@@ -164,7 +190,7 @@ def _verify_write(client, adapter, action, arguments, identity):
         for name, value in fields.items():
             key = f"fields.{name}"
             expected[key] = NULL_FIELD if value is None else value
-            extractors[key] = lambda item, name=name: _field_value(item, name)
+            extractors[key] = lambda item, name=name, value=value: _field_value(item, name, value)
     elif action == "create_list":
         builder = sharepoint_read_builder(client, "list_lists", arguments).by_list_id(identity)
         expected.update(display_name=arguments["display_name"])

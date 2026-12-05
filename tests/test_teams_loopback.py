@@ -6,9 +6,11 @@ steer the send, and every one must fail.
 """
 from __future__ import annotations
 
+from dataclasses import replace
+
 import pytest
 
-from microsoft365.teams_inbound import Activity, Identity, InboundDecision, InboundTeamsError
+from microsoft365.teams_inbound import Activity, ConversationRegistry, Identity, InboundDecision, InboundTeamsError, admit_activity
 from microsoft365.teams_loopback import (
     NO_REPLY_ROUTE,
     REPLY_NOT_DELIVERABLE,
@@ -50,7 +52,22 @@ def activity(*, activity_type="message", text="hello", activity_id="activity-1",
     )
 
 
-def decision(*, duplicate=False, model=None):
+def router_with_session() -> ReplyRouter:
+    registry = ConversationRegistry()
+    registry.bind(IDENTITY, "session-a")
+    return ReplyRouter(registry)
+
+
+def decision(*, duplicate=False, model=None, router=None):
+    if router is not None:
+        from tests.test_teams_inbound import AUDIENCE, NOW, activity_payload, token_for, verifier
+
+        admitted = admit_activity(
+            authorization=f"Bearer {token_for()}",
+            payload=activity_payload(tenant=TENANT, sender=SENDER, conversation=CONVERSATION),
+            registry=router._registry, audience=AUDIENCE, verify_signature=verifier(), now=NOW,
+        )
+        return replace(admitted, activity=model or activity(), duplicate=duplicate)
     return InboundDecision(
         session_id="session-a",
         identity=IDENTITY,
@@ -80,23 +97,23 @@ def test_a_route_rejects_an_unknown_content_type():
 
 
 def test_an_unbound_identity_has_no_route():
-    router = ReplyRouter()
+    router = router_with_session()
     with pytest.raises(LoopbackError) as caught:
         router.route_for(IDENTITY)
     assert caught.value.status == NO_REPLY_ROUTE
 
 
 def test_a_bound_identity_resolves_to_the_operators_route():
-    router = ReplyRouter()
-    router.bind(IDENTITY, ReplyRoute(chat_id=CHAT_ID))
+    router = router_with_session()
+    router.bind(IDENTITY, ReplyRoute(chat_id=CHAT_ID), session_id="session-a")
     assert router.route_for(IDENTITY).chat_id == CHAT_ID
     assert router.unbind(IDENTITY) is True
     assert router.unbind(IDENTITY) is False
 
 
 def test_the_route_is_keyed_by_tenant_too():
-    router = ReplyRouter()
-    router.bind(IDENTITY, ReplyRoute(chat_id=CHAT_ID))
+    router = router_with_session()
+    router.bind(IDENTITY, ReplyRoute(chat_id=CHAT_ID), session_id="session-a")
     with pytest.raises(LoopbackError) as caught:
         router.route_for(Identity("tenant-2", SENDER, CONVERSATION))
     assert caught.value.status == NO_REPLY_ROUTE
@@ -108,10 +125,10 @@ def test_the_route_is_keyed_by_tenant_too():
 def test_the_reply_goes_to_the_bound_chat_and_never_to_the_activity_conversation():
     """The core guarantee: the body cannot steer the destination."""
     hostile = activity(conversation="19:attacker-controlled@thread.v2")
-    router = ReplyRouter()
-    router.bind(IDENTITY, ReplyRoute(chat_id=CHAT_ID))
+    router = router_with_session()
+    router.bind(IDENTITY, ReplyRoute(chat_id=CHAT_ID), session_id="session-a")
 
-    plan = plan_reply_for(decision=decision(model=hostile), router=router, render=lambda a: "ok")
+    plan = plan_reply_for(decision=decision(model=hostile, router=router), router=router, render=lambda a: "ok")
 
     assert plan.chat_id == CHAT_ID
     assert plan.chat_id != hostile.conversation_id
@@ -125,9 +142,9 @@ def test_the_reply_goes_to_the_bound_chat_and_never_to_the_activity_conversation
 
 def test_the_send_arguments_name_the_dispatch_action_and_the_route_only():
     """``action`` is what lets the plan use the gated dispatch path; nothing else is added."""
-    router = ReplyRouter()
-    router.bind(IDENTITY, ReplyRoute(chat_id=CHAT_ID))
-    plan = plan_reply_for(decision=decision(), router=router, render=lambda a: "ok")
+    router = router_with_session()
+    router.bind(IDENTITY, ReplyRoute(chat_id=CHAT_ID), session_id="session-a")
+    plan = plan_reply_for(decision=decision(router=router), router=router, render=lambda a: "ok")
     assert set(plan.to_send_arguments()) == {"action", "chat_id", "body", "content_type"}
 
 
@@ -136,9 +153,9 @@ def test_the_plan_is_usable_through_the_gated_dispatch_path():
     from microsoft365.contract import Settings
     from microsoft365.validation import check
 
-    router = ReplyRouter()
-    router.bind(IDENTITY, ReplyRoute(chat_id=CHAT_ID))
-    plan = plan_reply_for(decision=decision(), router=router, render=lambda a: "ok")
+    router = router_with_session()
+    router.bind(IDENTITY, ReplyRoute(chat_id=CHAT_ID), session_id="session-a")
+    plan = plan_reply_for(decision=decision(router=router), router=router, render=lambda a: "ok")
     arguments = plan.to_send_arguments()
 
     settings = Settings.from_mapping(
@@ -152,9 +169,9 @@ def test_the_plan_is_usable_through_the_gated_dispatch_path():
 def test_a_service_url_in_the_body_never_reaches_the_plan():
     hostile = activity()
     hostile = Activity(**{**hostile.__dict__, "service_url": "https://evil.example/hook"})
-    router = ReplyRouter()
-    router.bind(IDENTITY, ReplyRoute(chat_id=CHAT_ID))
-    plan = plan_reply_for(decision=decision(model=hostile), router=router, render=lambda a: "ok")
+    router = router_with_session()
+    router.bind(IDENTITY, ReplyRoute(chat_id=CHAT_ID), session_id="session-a")
+    plan = plan_reply_for(decision=decision(model=hostile, router=router), router=router, render=lambda a: "ok")
     assert "evil.example" not in str(plan.to_send_arguments())
     assert "evil.example" not in str(plan.to_result())
 
@@ -220,14 +237,14 @@ def test_a_reply_within_the_limit_is_kept_verbatim():
 
 def test_a_renderer_failure_is_a_refusal_not_an_empty_message():
     """A session that could not answer must not look like it answered nothing."""
-    router = ReplyRouter()
-    router.bind(IDENTITY, ReplyRoute(chat_id=CHAT_ID))
+    router = router_with_session()
+    router.bind(IDENTITY, ReplyRoute(chat_id=CHAT_ID), session_id="session-a")
 
     def explode(_activity):
         raise RuntimeError("template blew up: secret=abc")
 
     with pytest.raises(LoopbackError) as caught:
-        plan_reply_for(decision=decision(), router=router, render=explode)
+        plan_reply_for(decision=decision(router=router), router=router, render=explode)
     assert caught.value.status == REPLY_TEMPLATE_FAILED
     assert "secret" not in str(caught.value.to_result())
 
@@ -239,9 +256,9 @@ def test_the_renderer_sees_the_projected_activity_only():
         seen["model"] = model
         return "ok"
 
-    router = ReplyRouter()
-    router.bind(IDENTITY, ReplyRoute(chat_id=CHAT_ID))
-    plan_reply_for(decision=decision(), router=router, render=render)
+    router = router_with_session()
+    router.bind(IDENTITY, ReplyRoute(chat_id=CHAT_ID), session_id="session-a")
+    plan_reply_for(decision=decision(router=router), router=router, render=render)
     assert isinstance(seen["model"], Activity)
     assert seen["model"].text == "hello"
 
@@ -258,9 +275,9 @@ def ok_send(**kwargs):
 
 
 def test_a_successful_send_reports_the_message_id():
-    router = ReplyRouter()
-    router.bind(IDENTITY, ReplyRoute(chat_id=CHAT_ID))
-    plan = plan_reply_for(decision=decision(), router=router, render=lambda a: "ok")
+    router = router_with_session()
+    router.bind(IDENTITY, ReplyRoute(chat_id=CHAT_ID), session_id="session-a")
+    plan = plan_reply_for(decision=decision(router=router), router=router, render=lambda a: "ok")
 
     outcome = deliver_reply(plan, send=lambda arguments: {
         "status": "succeeded", "result": {"id": "message-1"}
@@ -272,9 +289,9 @@ def test_a_successful_send_reports_the_message_id():
 
 
 def test_the_send_receives_exactly_the_planned_arguments():
-    router = ReplyRouter()
-    router.bind(IDENTITY, ReplyRoute(chat_id=CHAT_ID))
-    plan = plan_reply_for(decision=decision(), router=router, render=lambda a: "the answer")
+    router = router_with_session()
+    router.bind(IDENTITY, ReplyRoute(chat_id=CHAT_ID), session_id="session-a")
+    plan = plan_reply_for(decision=decision(router=router), router=router, render=lambda a: "the answer")
     captured = {}
 
     def send(arguments):
@@ -365,9 +382,9 @@ def test_the_outcome_result_carries_no_reply_text_and_no_chat_id():
 
 
 def test_an_html_route_keeps_its_content_type():
-    router = ReplyRouter()
-    router.bind(IDENTITY, ReplyRoute(chat_id=CHAT_ID, content_type="html"))
-    plan = plan_reply_for(decision=decision(), router=router, render=lambda a: "<b>ok</b>")
+    router = router_with_session()
+    router.bind(IDENTITY, ReplyRoute(chat_id=CHAT_ID, content_type="html"), session_id="session-a")
+    plan = plan_reply_for(decision=decision(router=router), router=router, render=lambda a: "<b>ok</b>")
     assert plan.content_type == "html"
     assert plan.to_send_arguments()["content_type"] == "html"
 
@@ -387,9 +404,9 @@ def test_the_planned_arguments_are_accepted_by_the_real_send_handler():
     # The generated builder percent-encodes the chat id into the path.
     encoded = quote(CHAT_ID, safe="")
     adapter = HandlerGraphAdapter({("POST", f"/chats/{encoded}/messages"): {}})
-    router = ReplyRouter()
-    router.bind(IDENTITY, ReplyRoute(chat_id=CHAT_ID))
-    plan = plan_reply_for(decision=decision(), router=router, render=lambda a: "the answer")
+    router = router_with_session()
+    router.bind(IDENTITY, ReplyRoute(chat_id=CHAT_ID), session_id="session-a")
+    plan = plan_reply_for(decision=decision(router=router), router=router, render=lambda a: "the answer")
 
     outcome = deliver_reply(
         plan,
@@ -411,10 +428,10 @@ def test_the_loopback_never_posts_to_a_chat_the_binding_did_not_name():
     hostile_chat = "19:attacker@thread.v2"
     encoded = quote(CHAT_ID, safe="")
     adapter = HandlerGraphAdapter({("POST", f"/chats/{encoded}/messages"): {}})
-    router = ReplyRouter()
-    router.bind(IDENTITY, ReplyRoute(chat_id=CHAT_ID))
+    router = router_with_session()
+    router.bind(IDENTITY, ReplyRoute(chat_id=CHAT_ID), session_id="session-a")
     plan = plan_reply_for(
-        decision=decision(model=activity(conversation=hostile_chat)),
+        decision=decision(model=activity(conversation=hostile_chat), router=router),
         router=router,
         render=lambda a: "ok",
     )

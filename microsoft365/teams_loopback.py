@@ -26,19 +26,24 @@ never a fallback to the body.
 """
 from __future__ import annotations
 
-import re
-from dataclasses import dataclass
+import json
+from dataclasses import dataclass, field, replace
 from typing import Any, Callable, Mapping
 
 from .errors import MESSAGES, GraphError
-from .teams_inbound import Activity, Identity, InboundDecision, InboundTeamsError
+from .teams_inbound import (
+    INBOUND_REFUSAL_STATUSES,
+
+    Activity,
+    ConversationRegistry,
+    Identity,
+    InboundDecision,
+    InboundTeamsError,
+    _refuse_reentrancy,
+)
 
 #: Replies are bounded like any other outbound text in this plugin.
 MAX_REPLY_LENGTH = 4000
-
-#: The shape of an error label that may be rendered into a webhook response: the taxonomy's
-#: short lower-case token, never free text from a host callable.
-_ERROR_STATUS = re.compile(r"[a-z_]{1,64}\Z")
 
 #: The operation a composed reply is sent through, as the dispatch path names it.
 SEND_CHAT_MESSAGE = "send_chat_message"
@@ -98,18 +103,33 @@ class ReplyRoute:
 
 
 class ReplyRouter:
-    """Binds external identities to reply routes, and composes the reply for one Activity."""
+    """Manage reply routes on the same registry used to admit an Activity."""
 
-    def __init__(self) -> None:
-        self._routes: dict[tuple[str, str, str], ReplyRoute] = {}
+    def __init__(self, registry: ConversationRegistry) -> None:
+        self._registry = registry
 
-    def bind(self, identity: Identity, route: ReplyRoute) -> None:
+    def bind(self, identity: Identity, route: ReplyRoute, *, session_id: str) -> None:
+        """Set a route only for the named session's current inbound binding."""
+        _refuse_reentrancy()
         if not isinstance(route, ReplyRoute):
             raise LoopbackError("validation_error", status=NO_REPLY_ROUTE)
-        self._routes[identity.as_key()] = route
+        key = identity.as_key()
+        with self._registry._delivery_lock:
+            binding = self._registry._bindings.get(key)
+            if binding is None or binding.session_id != session_id:
+                raise LoopbackError("validation_error", status=NO_REPLY_ROUTE)
+            if binding.reply_route != route:
+                self._registry._bindings[key] = replace(binding, reply_route=route)
 
     def unbind(self, identity: Identity) -> bool:
-        return self._routes.pop(identity.as_key(), None) is not None
+        _refuse_reentrancy()
+        key = identity.as_key()
+        with self._registry._delivery_lock:
+            binding = self._registry._bindings.get(key)
+            if binding is None or binding.reply_route is None:
+                return False
+            self._registry._bindings[key] = replace(binding, reply_route=None)
+            return True
 
     def route_for(self, identity: Identity) -> ReplyRoute:
         """The route bound to an identity, or a refusal.
@@ -117,10 +137,20 @@ class ReplyRouter:
         There is no default route and no "reply to the same conversation the Activity came
         from": an unbound identity is refused, because the body is not a routing authority.
         """
-        route = self._routes.get(identity.as_key())
-        if route is None:
+        binding = self._registry._bindings.get(identity.as_key())
+        if binding is None or binding.reply_route is None:
             raise LoopbackError("validation_error", status=NO_REPLY_ROUTE)
-        return route
+        return binding.reply_route
+
+    def _route_for_decision(self, decision: InboundDecision) -> ReplyRoute:
+        binding = decision._binding
+        current = self._registry._bindings.get(decision.identity.as_key())
+        if (
+            binding is None or binding is not current or binding.session_id != decision.session_id
+            or binding.reply_route is None
+        ):
+            raise LoopbackError("validation_error", status=NO_REPLY_ROUTE)
+        return binding.reply_route
 
 
 def validate_reply_text(text: Any) -> str:
@@ -144,6 +174,7 @@ class ReplyPlan:
     content_type: str
     session_id: str
     activity_id: str
+    _check_route: Callable[[], ReplyRoute] | None = field(default=None, repr=False, compare=False)
 
     def to_send_arguments(self) -> dict:
         """The exact arguments ``teams.send_chat_message`` takes -- nothing more.
@@ -159,6 +190,10 @@ class ReplyPlan:
         cannot reach that path at all, which is what pushed the only working integration onto a
         raw handler call -- the bypass the inbound boundary exists to prevent.
         """
+        if self._check_route is not None:
+            route = self._check_route()
+            if (route.chat_id, route.content_type) != (self.chat_id, self.content_type):
+                raise LoopbackError("validation_error", status=NO_REPLY_ROUTE)
         return {
             "action": SEND_CHAT_MESSAGE,
             "chat_id": self.chat_id,
@@ -199,6 +234,16 @@ def plan_reply(
     if decision.activity.activity_id is None:
         raise LoopbackError("validation_error", status=REPLY_NOT_DELIVERABLE)
 
+    check_route = None
+    if decision._registry is not None:
+        router = ReplyRouter(decision._registry)
+
+        def check_route() -> ReplyRoute:
+            return router._route_for_decision(decision)
+
+        if check_route() != route:
+            raise LoopbackError("validation_error", status=NO_REPLY_ROUTE)
+
     body = validate_reply_text(text)
     if route.content_type == "text" and len(body) > MAX_REPLY_LENGTH:
         raise LoopbackError("validation_error", status=REPLY_TOO_LONG)
@@ -209,6 +254,7 @@ def plan_reply(
         content_type=route.content_type,
         session_id=decision.session_id,
         activity_id=decision.activity.activity_id,
+        _check_route=check_route,
     )
 
 
@@ -218,13 +264,15 @@ def plan_reply_for(
     router: ReplyRouter,
     render: Callable[[Activity], Any],
 ) -> ReplyPlan:
-    """Resolve the route from the binding, run the renderer, and compose the reply.
+    """Verify the admitted route, run the renderer, and compose the reply.
 
     ``render`` receives the projected :class:`Activity` -- never the raw body -- and returns the
     reply text. Its failure is a refusal, not an empty reply: a session that could not answer
     must not appear to have answered nothing.
     """
-    route = router.route_for(decision.identity)
+    if not isinstance(decision, InboundDecision) or decision.duplicate or decision.activity.type != "message":
+        raise LoopbackError("validation_error", status=REPLY_NOT_DELIVERABLE)
+    route = router._route_for_decision(decision)
     try:
         text = render(decision.activity)
     except Exception as exc:  # noqa: BLE001 - a failed render is a refusal, never an empty send
@@ -259,19 +307,21 @@ def _error_status(value: Any, default: str = "send_failed") -> str:
 
     The status is rendered into the webhook's JSON response, and the ``send`` callable is host
     code: an arbitrary string from it would be copied into an HTTP body. Only the taxonomy's
-    shape (a short lower-case token) is accepted; anything else becomes ``send_failed``.
+    known refusal labels are accepted; anything else becomes ``send_failed``.
     """
-    text = str(value or default)
-    return text if _ERROR_STATUS.fullmatch(text) else default
+    if isinstance(value, str) and (value in MESSAGES or value in INBOUND_REFUSAL_STATUSES):
+        return value
+    return default
 
 
-def deliver_reply(plan: ReplyPlan, *, send: Callable[[Mapping], Mapping]) -> ReplyOutcome:
+def deliver_reply(plan: ReplyPlan, *, send: Callable[[Mapping], Mapping | str]) -> ReplyOutcome:
     """Hand the plan to the send path and report what it said.
 
     ``send`` is the already-authorised outbound operation -- in production, the
     ``teams.send_chat_message`` handler with its own settings, preflight and permission checks.
     This function passes the arguments the plan built and no others, so the send path cannot be
-    steered by anything upstream of it.
+    steered by anything upstream of it. Accept either a direct handler mapping or a JSON object
+    from the registered dispatcher.
 
     A send failure is reported as an un-delivered outcome with a sanitized status rather than
     raised: the caller has an Activity it already committed to answering and needs to know the
@@ -281,6 +331,9 @@ def deliver_reply(plan: ReplyPlan, *, send: Callable[[Mapping], Mapping]) -> Rep
         raise LoopbackError("validation_error", status=REPLY_NOT_DELIVERABLE)
     try:
         response = send(plan.to_send_arguments())
+    except LoopbackError as exc:
+        status = NO_REPLY_ROUTE if exc.status == NO_REPLY_ROUTE else "send_failed"
+        return ReplyOutcome(plan=plan, delivered=False, error_status=status)
     except InboundTeamsError as exc:
         return ReplyOutcome(plan=plan, delivered=False, error_status=_error_status(exc.status))
     except GraphError as exc:
@@ -290,9 +343,14 @@ def deliver_reply(plan: ReplyPlan, *, send: Callable[[Mapping], Mapping]) -> Rep
     except Exception:  # noqa: BLE001 - an unexpected send failure is still not a delivered reply
         return ReplyOutcome(plan=plan, delivered=False, error_status="send_failed")
 
+    if isinstance(response, str):
+        try:
+            response = json.loads(response)
+        except (ValueError, RecursionError):
+            return ReplyOutcome(plan=plan, delivered=False, error_status="send_failed")
     if not isinstance(response, Mapping):
         return ReplyOutcome(plan=plan, delivered=False, error_status="send_failed")
-    if response.get("status") == "succeeded":
+    if response.get("status") == "succeeded" and "error" not in response:
         result = response.get("result")
         message_id = result.get("id") if isinstance(result, Mapping) else None
         return ReplyOutcome(

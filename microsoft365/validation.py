@@ -878,6 +878,18 @@ def _validate_timestamp(context: _Context, name: str, value: Any, spec: Argument
         )
 
 
+def parse_task_timestamp(name: str, value: Any) -> datetime:
+    """Convert a task write timestamp with an explicit offset to a generated-model value."""
+    if isinstance(value, str) and len(value) <= _TIMESTAMP_MAX_LENGTH and "T" in value:
+        try:
+            value = datetime.fromisoformat(value)
+        except ValueError:
+            value = None
+    if not isinstance(value, datetime) or value.utcoffset() is None:
+        raise ValueError(f"{name} must be a valid ISO-8601 date and time with a UTC offset")
+    return value
+
+
 def _validate_time_zone(context: _Context, name: str, value: Any, spec: ArgumentSpec) -> None:
     del context
     if not isinstance(value, str):

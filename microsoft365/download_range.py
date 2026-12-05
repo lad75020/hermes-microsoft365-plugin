@@ -30,9 +30,9 @@ This module now implements a real bounded-streaming transport for small files
    ``Content-Range`` that echoes exactly that window; a ``200`` (range ignored) or a wrong
    window is refused, never silently accepted as the right bytes.
 6. Enforce the byte budget twice: before reading, a declared ``Content-Length`` over the
-   budget is refused without touching the body; while reading, the stream is read in fixed
-   chunks and aborted the instant the running total exceeds the budget, even with no
-   ``Content-Length`` at all (a chunked or lying server cannot force an unbounded buffer).
+   budget is refused without touching the body; each raw transport piece is checked before
+   buffering, even with no ``Content-Length``. An absolute deadline starts before the GET,
+   including headers and body; each socket read is capped by the remaining time.
    Only an ``identity`` body is accepted, so the ceiling is on the bytes actually buffered
    rather than on a compressed length that can expand.
 7. Re-read the authenticated metadata (id, size, eTag) **after** the download and refuse the
@@ -51,16 +51,17 @@ Security and memory invariants
 * The small-file path streams through ``httpx`` with an explicit byte ceiling enforced during
   the read over an ``identity``-encoded body (any other encoding is refused before the body is
   touched), never after an unbounded buffer has already been filled.
-* Every failure is a sanitized taxonomy error with a static message plus a bounded ``status``;
-  raw Graph/transport text stays in ``__cause__``.
+* Preauthenticated transfer failures use a sanitized taxonomy error with a static message
+  and bounded ``status``; request exceptions that might expose the URL are not rendered.
 """
 from __future__ import annotations
 
+from contextvars import ContextVar
 from dataclasses import dataclass
 import time
 from typing import Any, Callable
-from urllib.parse import urlsplit
 
+import httpcore
 import httpx
 from kiota_abstractions.base_request_configuration import RequestConfiguration
 from kiota_abstractions.headers_collection import HeadersCollection
@@ -79,7 +80,9 @@ from .files import (
     _request_adapter,
     _response_header,
     _stream_response,
+    allowed_transfer_url,
     drive_item_address,
+    preauthenticated_response,
     validate_drive_id,
 )
 from .results import BinaryResult, binary_result
@@ -121,8 +124,7 @@ DOWNLOAD_TIMEOUT_SECONDS = 30.0
 #: gigabytes of buffer. ``identity`` is requested and anything else is refused.
 ACCEPTED_CONTENT_ENCODINGS = ("", "identity")
 
-#: The read granularity of the bounded body. A fixed chunk size keeps the overshoot past the
-#: budget to one chunk, even when the response is streamed with no ``Content-Length`` at all.
+#: The pinned HTTP/1.1 transport's maximum raw socket read, not an HTTPX coalescing size.
 READ_CHUNK_BYTES = 64 * 1024
 
 INVALID_RANGE_SIZE = "invalid_range_size"
@@ -405,7 +407,7 @@ def _item_identity(item: Any) -> tuple[str, str]:
 
 
 def _download_url(item: Any) -> str:
-    """The preauthenticated download URL Graph attaches to item metadata, validated as https.
+    """The preauthenticated download URL Graph attaches to item metadata, policy-checked.
 
     This is read from ``additional_data`` because Kiota does not model an undeclared OData
     property; a caller never supplies this value, so no injected string can reach it.
@@ -414,15 +416,60 @@ def _download_url(item: Any) -> str:
     url = data.get(DOWNLOAD_URL_FIELD) if isinstance(data, dict) else None
     if not isinstance(url, str) or not url.strip():
         raise DownloadRangeError("configuration_error", status=DOWNLOAD_URL_UNAVAILABLE)
-    try:
-        parsed = urlsplit(url)
-    except ValueError as exc:
-        # A malformed URL (an unbalanced IPv6 literal, for instance) is a refusal, not a
-        # traceback escaping the plugin's error envelope.
-        raise DownloadRangeError("configuration_error", status=DOWNLOAD_URL_INVALID) from exc
-    if parsed.scheme != "https" or not parsed.netloc:
+    if not allowed_transfer_url(url):
         raise DownloadRangeError("configuration_error", status=DOWNLOAD_URL_INVALID)
     return url
+
+
+@dataclass(frozen=True)
+class _Deadline:
+    expires: float
+    clock: Callable[[], float]
+
+    def limit(self, operation_timeout: float | None) -> float:
+        remaining = self.expires - self.clock()
+        if remaining <= 0:
+            raise httpcore.ReadTimeout("transfer deadline exceeded")
+        return remaining if operation_timeout is None else min(operation_timeout, remaining)
+
+
+_ACTIVE_DEADLINE: ContextVar[_Deadline | None] = ContextVar("m365_download_deadline", default=None)
+
+
+def _limit_socket_timeout(timeout: float | None) -> float | None:
+    deadline = _ACTIVE_DEADLINE.get()
+    return timeout if deadline is None else deadline.limit(timeout)
+
+
+class _DeadlineStream(httpcore.NetworkStream):
+    """Clamp at each socket read, including reads hidden in HTTP header/chunk framing."""
+
+    def __init__(self, stream: httpcore.NetworkStream):
+        self._stream = stream
+
+    def read(self, max_bytes: int, timeout: float | None = None) -> bytes:
+        return self._stream.read(max_bytes, timeout=_limit_socket_timeout(timeout))
+
+    def write(self, buffer: bytes, timeout: float | None = None) -> None:
+        self._stream.write(buffer, timeout=_limit_socket_timeout(timeout))
+
+    def start_tls(self, ssl_context, server_hostname=None, timeout=None):
+        return _DeadlineStream(self._stream.start_tls(
+            ssl_context, server_hostname, _limit_socket_timeout(timeout),
+        ))
+
+    def get_extra_info(self, info):
+        return self._stream.get_extra_info(info)
+
+    def close(self):
+        self._stream.close()
+
+
+class _DeadlineBackend(httpcore.SyncBackend):
+    def connect_tcp(self, host, port, timeout=None, local_address=None, socket_options=None):
+        return _DeadlineStream(super().connect_tcp(
+            host, port, _limit_socket_timeout(timeout), local_address, socket_options,
+        ))
 
 
 def http_client_default() -> httpx.Client:
@@ -436,7 +483,12 @@ def http_client_default() -> httpx.Client:
     what is decoded into memory, so a compressed carrier would defeat it: a small
     ``Content-Length`` can describe a body that expands a thousandfold.
     """
+    transport = httpx.HTTPTransport(trust_env=False)
+    # HTTPX 0.28.1 has no public network_backend argument. Its bundled transport uses
+    # HTTPCore's ConnectionPool; set the backend before any connections are opened.
+    transport._pool._network_backend = _DeadlineBackend()
     return httpx.Client(
+        transport=transport,
         trust_env=False,
         follow_redirects=False,
         timeout=httpx.Timeout(DOWNLOAD_TIMEOUT_SECONDS),
@@ -449,51 +501,38 @@ def _bounded_body(
     *,
     limit_bytes: int,
     clock: Callable[[], float] = time.monotonic,
+    deadline: _Deadline | None = None,
+    read_timeout: float | None = None,
 ) -> bytes:
-    """Read an unencoded streamed body in chunks, bounded in bytes *and* in wall time.
-
-    Three properties make this a ceiling rather than an after-the-fact check:
-
-    * any ``Content-Encoding`` other than ``identity`` is refused *before* a byte is read, and
-      the client asks for ``identity`` in the first place. That matters because ``iter_bytes``
-      would otherwise expand a compressed carrier transparently: gzip alone reaches roughly
-      1000:1, so a small declared ``Content-Length`` could describe gigabytes of buffer. With
-      the encoding refused, the decoder httpx installs is the identity one and the bytes read
-      are the bytes on the wire;
-    * the read is chunked at :data:`READ_CHUNK_BYTES` and the running total is checked after
-      every chunk, so a response with no (or a lying) ``Content-Length`` is stopped within one
-      chunk of the budget instead of after an unbounded buffer has been filled;
-    * the whole read carries one deadline (:data:`DOWNLOAD_TIMEOUT_SECONDS` from the first
-      chunk). A server that drips a byte at a time stays under every per-operation timeout yet
-      would hold a synchronous handler for as long as it liked; the deadline is what bounds it.
-
-    ``clock`` is injectable so the deadline is testable without sleeping.
-    """
+    """Check every raw piece, without waiting for HTTPX to coalesce a full chunk."""
     encoding = (response.headers.get("Content-Encoding") or "").strip().lower()
     if encoding not in ACCEPTED_CONTENT_ENCODINGS:
         raise DownloadRangeError("service_error", status=DOWNLOAD_ENCODING_REFUSED)
-    deadline = clock() + DOWNLOAD_TIMEOUT_SECONDS
+    if deadline is None:
+        deadline = _Deadline(clock() + DOWNLOAD_TIMEOUT_SECONDS, clock)
+    raw = iter((response.content,)) if response.is_stream_consumed else response.iter_raw()
+    timeouts = response.request.extensions.setdefault("timeout", {})
     data = bytearray()
-    for chunk in response.iter_bytes(chunk_size=READ_CHUNK_BYTES):
+    while True:
+        try:
+            timeouts["read"] = deadline.limit(read_timeout)
+            chunk = next(raw, None)
+            deadline.limit(read_timeout)
+        except (httpcore.ReadTimeout, httpx.ReadTimeout):
+            raise DownloadRangeError("service_error", status=RANGE_FAILED, size_bytes=len(data)) from None
+        if chunk is None:
+            return bytes(data)
+        if len(data) + len(chunk) > limit_bytes:
+            raise DownloadRangeError(
+                "validation_error", status=DOWNLOAD_TOO_LARGE,
+                size_bytes=len(data) + len(chunk), limit_bytes=limit_bytes,
+            )
         data.extend(chunk)
-        if len(data) > limit_bytes:
-            raise DownloadRangeError(
-                "validation_error",
-                status=DOWNLOAD_TOO_LARGE,
-                size_bytes=len(data),
-                limit_bytes=limit_bytes,
-            )
-        if clock() > deadline:
-            raise DownloadRangeError(
-                "service_error",
-                status=RANGE_FAILED,
-                size_bytes=len(data),
-                limit_bytes=limit_bytes,
-            )
-    return bytes(data)
 
 
-def _read_preauth_response(response: httpx.Response, *, size: int) -> bytes:
+def _read_preauth_response(
+    response: httpx.Response, *, size: int, deadline: _Deadline, read_timeout: float | None,
+) -> bytes:
     """Validate status/``Content-Range``/``Content-Length`` and read the bounded body."""
     status = response.status_code
     if 300 <= status < 400:
@@ -502,7 +541,10 @@ def _read_preauth_response(response: httpx.Response, *, size: int) -> bytes:
     if size == 0:
         if status not in (200, 204, 206):
             raise DownloadRangeError("service_error", status=RANGE_NOT_CONTENT_PARTIAL)
-        data = _bounded_body(response, limit_bytes=SMALL_DOWNLOAD_BUDGET_BYTES)
+        data = _bounded_body(
+            response, limit_bytes=SMALL_DOWNLOAD_BUDGET_BYTES,
+            deadline=deadline, read_timeout=read_timeout,
+        )
         if data:
             raise DownloadRangeError(
                 "precondition_failed", status=DOWNLOAD_SIZE_MISMATCH, size_bytes=len(data)
@@ -535,7 +577,10 @@ def _read_preauth_response(response: httpx.Response, *, size: int) -> bytes:
                 limit_bytes=SMALL_DOWNLOAD_BUDGET_BYTES,
             )
 
-    data = _bounded_body(response, limit_bytes=SMALL_DOWNLOAD_BUDGET_BYTES)
+    data = _bounded_body(
+        response, limit_bytes=SMALL_DOWNLOAD_BUDGET_BYTES,
+        deadline=deadline, read_timeout=read_timeout,
+    )
     if len(data) != size:
         raise DownloadRangeError(
             "precondition_failed", status=DOWNLOAD_SIZE_MISMATCH, size_bytes=len(data), limit_bytes=size
@@ -550,19 +595,28 @@ def fetch_preauthenticated(url: str, *, size: int, http_client: httpx.Client) ->
     ``httpx.Client`` built on ``httpx.MockTransport`` so the real-seam contract (status,
     headers, chunked body) is exercised without any network access.
     """
+    if not allowed_transfer_url(url):
+        raise DownloadRangeError("configuration_error", status=DOWNLOAD_URL_INVALID)
     headers = {"Range": f"bytes=0-{size - 1}"} if size > 0 else {}
+    clock = time.monotonic
+    deadline = _Deadline(clock() + DOWNLOAD_TIMEOUT_SECONDS, clock)
+    token = _ACTIVE_DEADLINE.set(deadline)
     try:
-        with http_client.stream("GET", url, headers=headers) as response:
-            return _read_preauth_response(response, size=size)
+        operation_timeouts = http_client.timeout.as_dict()
+        timeouts = {name: deadline.limit(value) for name, value in operation_timeouts.items()}
+        with preauthenticated_response(
+            http_client, "GET", url, headers=headers, extensions={"timeout": timeouts},
+        ) as response:
+            deadline.limit(None)
+            return _read_preauth_response(
+                response, size=size, deadline=deadline, read_timeout=operation_timeouts["read"],
+            )
     except DownloadRangeError:
         raise
-    except httpx.HTTPError as exc:
-        raise DownloadRangeError("service_error", status=RANGE_FAILED) from exc
-    except Exception as exc:  # noqa: BLE001 - the module owes a sanitized error, always
-        # The module's contract is that every failure leaves as a taxonomy error, so an
-        # unexpected transport failure (a URL httpx refuses, a decoder quirk, a bug in the
-        # client seam) must not escape as a raw traceback into the host.
-        raise DownloadRangeError("service_error", status=RANGE_FAILED) from exc
+    except Exception:  # noqa: BLE001 - transport exception may include the URL
+        raise DownloadRangeError("service_error", status=RANGE_FAILED) from None
+    finally:
+        _ACTIVE_DEADLINE.reset(token)
 
 
 def download_file_auto(

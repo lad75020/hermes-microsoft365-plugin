@@ -674,7 +674,7 @@ def test_todo_write_refuses_a_null_value_instead_of_dropping_the_field(graph_cli
 @pytest.mark.parametrize(
     ("case", "field", "value", "message"),
     [
-        ("todo_update_tasks", "due_date_time", "2026-01-01T00:00:00Z", "must be a DateTimeTimeZone"),
+        ("todo_update_tasks", "due_date_time", "2026-01-01T00:00:00", "UTC offset"),
         ("todo_update_tasks", "body", "just text", "must be an ItemBody"),
         ("todo_create_tasks", "due_date_time", {"dateTime": "2026-01-01T00:00:00Z"}, "must be a DateTimeTimeZone"),
     ],
@@ -714,6 +714,17 @@ def test_todo_write_accepts_the_real_generated_models_for_body_and_due_date(grap
         "body": {"content": "<p>Buy oat milk</p>", "contentType": "html"},
         "dueDateTime": {"dateTime": "2026-01-01T00:00:00", "timeZone": "UTC"},
     }
+
+
+def test_todo_write_refuses_generated_due_date_without_a_time_zone(graph_client):
+    from msgraph.generated.models.date_time_time_zone import DateTimeTimeZone
+    from microsoft365.sdk_contract import build_write_request_information
+
+    with pytest.raises(ValueError, match="time_zone is required"):
+        build_write_request_information(
+            graph_client, "todo_create_tasks", user_id="user", todo_list_id="list", title="Task",
+            due_date_time=DateTimeTimeZone(date_time="2026-01-01T00:00:00"),
+        )
 
 
 def test_todo_update_keeps_if_match_optional_and_requires_no_header(graph_client):

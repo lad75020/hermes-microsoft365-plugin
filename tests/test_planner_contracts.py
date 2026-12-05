@@ -227,7 +227,9 @@ def _create_task(client):
     from microsoft365.sdk_contract import build_write_request_information
 
     return build_write_request_information(
-        client, "planner_create_tasks", plan_id="plan", bucket_id="bucket", title="Draft"
+        client, "planner_create_tasks", plan_id="plan", bucket_id="bucket", title="Draft",
+        due_date_time="2026-12-05T00:00:00Z", start_date_time="2026-12-04T20:00:00-03:00",
+        percent_complete=0, priority=5,
     )
 
 
@@ -235,7 +237,8 @@ def _update_task(client):
     from microsoft365.sdk_contract import build_write_request_information
 
     return build_write_request_information(
-        client, "planner_update_tasks", planner_task_id="task", etag='"etag"', update_fields={"title": "Renamed"}
+        client, "planner_update_tasks", planner_task_id="task", etag='"etag"',
+        update_fields={"title": "Renamed", "due_date_time": "2026-12-06T00:00:00Z", "percent_complete": 100},
     )
 
 
@@ -286,7 +289,11 @@ STRICT_ENDPOINTS = {
         "contract_call": "build_write_request_information",
         "contract_case": "planner_create_tasks",
         "query_parameters": None,
-        "serialized_body": {"bucketId": "bucket", "planId": "plan", "title": "Draft"},
+        "serialized_body": {
+            "bucketId": "bucket", "planId": "plan", "title": "Draft",
+            "dueDateTime": "2026-12-05T00:00:00+00:00", "startDateTime": "2026-12-04T20:00:00-03:00",
+            "percentComplete": 0, "priority": 5,
+        },
         "if_match": set(),
     },
     ("PATCH", "/planner/tasks/{planner_task_id}"): {
@@ -294,7 +301,9 @@ STRICT_ENDPOINTS = {
         "contract_call": "build_write_request_information",
         "contract_case": "planner_update_tasks",
         "query_parameters": None,
-        "serialized_body": {"title": "Renamed"},
+        "serialized_body": {
+            "title": "Renamed", "dueDateTime": "2026-12-06T00:00:00+00:00", "percentComplete": 100,
+        },
         "if_match": {'"etag"'},
     },
 }

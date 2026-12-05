@@ -2,6 +2,8 @@ from __future__ import annotations
 
 import json
 
+import pytest
+
 
 def _settings(*, user_id="user-a", mode="application", capabilities=None):
     from microsoft365.contract import Settings
@@ -51,23 +53,36 @@ def test_preflight_reports_missing_profile_user_for_user_scoped_selection(monkey
     assert result["locally_ready"] is False
 
 
-def test_planner_only_preflight_does_not_require_user_or_secret_in_delegated_mode(monkeypatch):
+@pytest.mark.parametrize(("tenant_id", "client_id", "missing"), [
+    ("", "", ["client_id", "tenant_id"]),
+    ("", "client-a", ["tenant_id"]),
+    ("tenant-a", "", ["client_id"]),
+    ("tenant-a", "client-a", []),
+])
+def test_planner_delegated_preflight_requires_tenant_and_client_only(monkeypatch, tenant_id, client_id, missing):
     import agent.secret_scope
     from microsoft365.preflight import build_preflight
     from microsoft365.contract import Settings
 
-    monkeypatch.setattr(agent.secret_scope, "get_secret", lambda *args: (_ for _ in ()).throw(AssertionError("secret")))
+    secret_calls = []
+    monkeypatch.setattr(agent.secret_scope, "get_secret", lambda *args: secret_calls.append(args) or "secret-sentinel")
     result = build_preflight(
-        Settings.from_mapping({"authentication_mode": "delegated", "capabilities": {"planner": True}}),
+        Settings.from_mapping({
+            "tenant_id": tenant_id, "client_id": client_id,
+            "authentication_mode": "delegated", "capabilities": {"planner": True},
+        }),
         sdk_available=True,
     )
 
-    assert result["requirements"] == {"tenant_id": False, "client_id": False, "user_id": False}
+    assert secret_calls == []
     assert result["secret_present"] is None
-    assert result["missing"] == []
+    assert result["secret_scope_error"] is None
+    assert result["locally_ready"] is (not missing)
+    assert result["requirements"] == {"tenant_id": True, "client_id": True, "user_id": False}
+    assert result["missing"] == missing
     assert result["configuration"] == {
-        "tenant_id_configured": False,
-        "client_id_configured": False,
+        "tenant_id_configured": bool(tenant_id),
+        "client_id_configured": bool(client_id),
         "user_id_configured": False,
         "authentication_mode": "delegated",
         "capabilities": {"planner": {key: True for key in (
@@ -101,6 +116,22 @@ def test_preflight_selected_status_carries_definition_remote_verification_truth(
         status = result["operation_status"][key]
         assert status["remote_verification"] == definition.remote_verification
         assert status["remote_verification_evidence"] == list(definition.remote_verification_evidence)
+
+
+@pytest.mark.parametrize(("mode", "kind", "permission"), [
+    ("application", "application_role", "Chat.Read.All"),
+    ("delegated", "delegated_scope", "Chat.Read"),
+])
+def test_preflight_reports_permissions_for_configured_mode(mode, kind, permission):
+    from microsoft365.preflight import build_preflight
+
+    result = build_preflight(
+        _settings(mode=mode, capabilities={"teams": {"read_chat_messages": True}}),
+        sdk_available=True,
+    )
+    status = result["operation_status"]["teams.read_chat_messages"]
+    assert status["permissions"] == [permission]
+    assert status["permission_kind"] == kind
 
 
 def test_preflight_without_settings_has_no_operation_verification_rows():

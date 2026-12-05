@@ -18,8 +18,9 @@ except ImportError:  # pragma: no cover - the host supplies FastAPI
     Request = Any  # type: ignore[misc,assignment]
     JSONResponse = None  # type: ignore[assignment]
 
-from ..contract import ConfigurationError, OPERATION_REGISTRY, OPERATIONS, Settings, operation_status
-from ..preflight import build_preflight
+# Hermes imports the manifest entry as a top-level module, not as a package member.
+from microsoft365.contract import ConfigurationError, OPERATION_REGISTRY, Settings, operation_status
+from microsoft365.preflight import build_preflight, operation_permissions
 
 try:  # Hermes is optional when this package is tested outside the host.
     from hermes_cli.config import load_config, save_config
@@ -150,7 +151,7 @@ if router is not None:
                 "key": key,
                 "service": definition.service,
                 "operation": definition.operation,
-                "permissions": list(definition.permissions),
+                **operation_permissions(definition, mode),
                 "write": definition.write,
                 "status": asdict(status),
             })

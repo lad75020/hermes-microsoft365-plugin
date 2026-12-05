@@ -3,7 +3,6 @@ from __future__ import annotations
 
 from typing import Mapping
 
-from msgraph.generated.models.date_time_time_zone import DateTimeTimeZone
 from msgraph.generated.models.body_type import BodyType
 from msgraph.generated.models.item_body import ItemBody
 from msgraph.generated.models.todo_task import TodoTask
@@ -34,9 +33,10 @@ def _todo_model(case: str, fields: Mapping) -> TodoTask:
     normalized = dict(fields)
     if isinstance(normalized.get("body"), str):
         normalized["body"] = ItemBody(content_type=BodyType.Text, content=normalized["body"])
-    if isinstance(normalized.get("due_date_time"), str):
-        normalized["due_date_time"] = DateTimeTimeZone(date_time=normalized["due_date_time"])
-    return _todo_task_write_model(case, normalized)
+    try:
+        return _todo_task_write_model(case, normalized)
+    except ValueError:
+        refuse("validation_error", "The supplied To Do fields cannot be serialized into this request")
 
 
 def _list_builder(client, arguments: Mapping, operation: str):

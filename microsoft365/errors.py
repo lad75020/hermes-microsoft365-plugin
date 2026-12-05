@@ -228,8 +228,21 @@ _STRUCTURAL_KEYS = frozenset(
 )
 
 
+# OData property annotations can have a field name before the @ separator.
+_CAPABILITY_ANNOTATION = re.compile(r"@(?:microsoft\.graph|content)\.[^\s@]*url\s*$", re.IGNORECASE)
+
+
+def is_capability_annotation_key(key: Any) -> bool:
+    """Identify URL annotations that grant access rather than just locate an item."""
+    if isinstance(key, bytes):
+        key = key.decode("ascii", "replace")
+    return isinstance(key, str) and _CAPABILITY_ANNOTATION.search(key) is not None
+
+
 def is_sensitive_key(key: Any) -> bool:
     """True when a mapping key names credential material (case/underscore insensitive)."""
+    if is_capability_annotation_key(key):
+        return True
     if isinstance(key, bytes):
         try:
             text = key.decode("ascii", "replace")
@@ -268,6 +281,7 @@ class GraphError(RuntimeError):
         retry_after_seconds: float | None = None,
         correlation_id: str | None = None,
         status_code: int | None = None,
+        outcome_unknown: bool = False,
     ):
         if category not in CATEGORIES:
             raise ValueError(f"unknown microsoft 365 error category: {category!r}")
@@ -277,6 +291,7 @@ class GraphError(RuntimeError):
         self.retry_after_seconds = retry_after_seconds
         self.correlation_id = correlation_id
         self.status_code = status_code
+        self.outcome_unknown = bool(outcome_unknown)
         super().__init__(f"{self.category}: {self.message}")
 
     def to_result(self) -> dict:
@@ -286,6 +301,12 @@ class GraphError(RuntimeError):
             "message": self.message,
             "retryable": self.retryable,
         }
+        if self.outcome_unknown:
+            payload["outcome_unknown"] = True
+            payload["message"] = (
+                f"{payload['message'].rstrip('.')}. The write may have taken effect. "
+                "Verify the outcome before trying again."
+            )
         if self.retry_after_seconds is not None:
             payload["retry_after_seconds"] = self.retry_after_seconds
         if self.correlation_id is not None:
@@ -744,6 +765,11 @@ def run_with_retry(
             return action()
         except Exception as exc:  # every failure is classified, never re-raised raw
             failure = to_graph_error(exc)
+            if normalized not in SAFE_RETRY_METHODS:
+                # This is an attempted write, unlike validation/cancellation before action().
+                failure.retryable = False
+                failure.outcome_unknown |= failure.status_code in {None, 408, 500, 502, 503, 504}
+                raise failure
             decision = retry_decision(failure, method=normalized, attempt=attempt, max_attempts=limit)
             if not decision.retry:
                 raise failure

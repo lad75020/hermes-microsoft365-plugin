@@ -35,17 +35,23 @@ Security invariants
   :class:`microsoft365.files.TransferError`.
 * No ``Authorization`` header is attached to the chunk PUTs. The URL is already pre-authorized
   by Graph, and sending the tenant credential to a second origin would widen the blast radius.
-* Retries are bounded, use a fixed backoff supplied by the caller, and only replay the range
-  Graph asked for. A ``4xx`` is never retried: it is a contract failure, not a blip.
+* Ambiguous fragment responses trigger a bounded status GET through that same isolated
+  client. Replay requires a validated missing range; an unresolved potential commit is
+  never replayed or cancelled.
 
 Everything defaults to an injectable seam (``execute``/``put``/``sleep``) so the module is
 fully exercisable offline; production passes nothing and gets the real seam.
 """
 from __future__ import annotations
 
+from contextlib import ExitStack, nullcontext
 from dataclasses import dataclass, field
+from functools import partial
+import json
+import re
 from typing import Any, Callable, Mapping
-from urllib.parse import urlsplit
+
+import httpx
 
 from kiota_abstractions.base_request_configuration import RequestConfiguration
 from kiota_abstractions.headers_collection import HeadersCollection
@@ -57,9 +63,12 @@ from .files import (
     SIMPLE_TRANSFER_LIMIT_BYTES,
     SESSION_TRANSFER_LIMIT_BYTES,
     TransferError,
+    allowed_transfer_url,
     decoded_base64_length,
     drive_item_address,
+    preauthenticated_response,
     upload_file as simple_upload_file,
+    upload_commit_fields,
     validate_content_type,
     validate_drive_id,
 )
@@ -107,14 +116,19 @@ INVALID_CONFLICT_BEHAVIOR = "invalid_conflict_behavior"
 INVALID_UPLOAD_URL = "invalid_upload_url"
 UPLOAD_SESSION_FAILED = "upload_session_failed"
 UPLOAD_SESSION_INCOMPLETE = "upload_session_incomplete"
+UPLOAD_COMMIT_UNCERTAIN = "upload_commit_uncertain"
+_RECONCILE_STATUSES = frozenset({408, 416, 429, 500, 502, 503, 504})
+_MAX_STATUS_PROBES = 3
+_MAX_REPLY_BYTES = 64 * 1024
 UPLOAD_SESSION_TOO_LARGE = "upload_session_too_large"
 UPLOAD_SESSION_NO_NAME = "upload_session_no_name"
 
 _ACTIONS = {
-    INVALID_CHUNK_SIZE: "use a chunk size that is a multiple of 320 KiB and at most 60 MiB",
+    INVALID_CHUNK_SIZE: "use a chunk size that is a multiple of 320 KiB and less than 60 MiB",
     INVALID_CONFLICT_BEHAVIOR: "use one of replace, rename or fail",
     INVALID_UPLOAD_URL: "the session returned no usable pre-authenticated upload URL",
-    UPLOAD_SESSION_FAILED: "retry the upload; already committed chunks are not re-sent",
+    UPLOAD_SESSION_FAILED: "the transfer did not complete",
+    UPLOAD_COMMIT_UNCERTAIN: "check the destination before starting another upload; the last fragment may have committed",
     UPLOAD_SESSION_INCOMPLETE: "the transfer ended before Graph reported the file committed",
     UPLOAD_SESSION_TOO_LARGE: "upload through several sessions or reduce the file size",
     UPLOAD_SESSION_NO_NAME: "address the target file by a path ending in the file name",
@@ -172,7 +186,7 @@ def validate_chunk_size(chunk_size: Any) -> int:
     """A fragment size that is a multiple of 320 KiB within the supported bounds."""
     if isinstance(chunk_size, bool) or not isinstance(chunk_size, int):
         raise _reject(INVALID_CHUNK_SIZE)
-    if not CHUNK_SIZE_MULTIPLE <= chunk_size <= MAX_CHUNK_SIZE:
+    if not CHUNK_SIZE_MULTIPLE <= chunk_size < MAX_CHUNK_SIZE:
         raise _reject(INVALID_CHUNK_SIZE, chunk_size_bytes=chunk_size)
     if chunk_size % CHUNK_SIZE_MULTIPLE:
         raise _reject(INVALID_CHUNK_SIZE, chunk_size_bytes=chunk_size)
@@ -209,14 +223,7 @@ def validate_upload_url(upload_url: Any) -> str:
     The value never leaves this module; validating it here is what keeps a caller from
     redirecting the chunk PUTs at an origin the tenant did not authorize.
     """
-    if not isinstance(upload_url, str) or not upload_url or len(upload_url) > 4096:
-        raise UploadSessionError("configuration_error", status=INVALID_UPLOAD_URL)
-    if upload_url != upload_url.strip() or _has_control_characters(upload_url):
-        raise UploadSessionError("configuration_error", status=INVALID_UPLOAD_URL)
-    parts = urlsplit(upload_url)
-    if parts.scheme != "https" or not parts.netloc:
-        raise UploadSessionError("configuration_error", status=INVALID_UPLOAD_URL)
-    if parts.username or parts.password:
+    if not allowed_transfer_url(upload_url):
         raise UploadSessionError("configuration_error", status=INVALID_UPLOAD_URL)
     return upload_url
 
@@ -308,24 +315,32 @@ def create_upload_session(
     if not isinstance(session, UploadSession):
         raise UploadSessionError("service_error", status=UPLOAD_SESSION_FAILED)
     upload_url = validate_upload_url(getattr(session, "upload_url", None))
-    ranges = [
-        str(value) for value in (session.next_expected_ranges or []) if isinstance(value, str)
-    ]
-    return upload_url, ranges
+    ranges = session.next_expected_ranges
+    return upload_url, [] if ranges is None else ranges
 
 
-def _first_offset(ranges: list[str]) -> int | None:
-    """The next byte offset Graph expects, from its own ``nextExpectedRanges``, or ``None``.
+_MISSING_RANGE = re.compile(r"([0-9]{1,20})-([0-9]{0,20})")
 
-    ``None`` means the response carried no usable range. That is *not* the same as "start at
-    zero": a ``202`` that omits or mangles the range says nothing about where the transfer
-    should resume, and treating it as zero silently re-uploads every committed byte.
-    """
+
+def _first_interval(ranges: Any, total: int) -> tuple[int, int]:
+    """Validate the entire list, returning the earliest inclusive missing interval."""
+    if not isinstance(ranges, list) or not ranges:
+        raise UploadSessionError("service_error", status=UPLOAD_SESSION_INCOMPLETE)
+    first = None
+    previous_end = -1
     for value in ranges:
-        head = value.partition("-")[0]
-        if head.isdigit():
-            return int(head)
-    return None
+        match = _MISSING_RANGE.fullmatch(value) if isinstance(value, str) else None
+        if match is None:
+            raise UploadSessionError("service_error", status=UPLOAD_SESSION_INCOMPLETE)
+        start = int(match[1])
+        end = int(match[2]) if match[2] else total - 1
+        if not previous_end < start <= end < total:
+            raise UploadSessionError("service_error", status=UPLOAD_SESSION_INCOMPLETE)
+        if first is None:
+            first = (start, end)
+        previous_end = end
+    assert first is not None
+    return first
 
 
 def _committed_item(candidate: Any):
@@ -338,9 +353,8 @@ def _committed_item(candidate: Any):
 def _committed_drive_item(body: Any):
     """Build a real ``DriveItem`` from a committed response body, or ``None``.
 
-    The chunk seam receives raw JSON rather than a generated model, so the item is constructed
-    from the deserialized payload here; only the three reconciliation fields are read and only
-    scalar values are accepted.
+    The chunk seam receives bounded raw JSON rather than a generated model. Only ordinary
+    DriveItem display metadata and opaque identity/version fields are retained.
     """
     if not isinstance(body, Mapping):
         return None
@@ -350,6 +364,7 @@ def _committed_drive_item(body: Any):
         "id": body.get("id"),
         "web_url": body.get("webUrl"),
         "e_tag": body.get("eTag"),
+        "c_tag": body.get("cTag"),
         "name": body.get("name"),
         "size": body.get("size"),
     }
@@ -373,14 +388,15 @@ def upload_chunks(
     put: Callable[..., Any],
     sleep: Callable[[float], None],
     max_attempts: int = MAX_CHUNK_ATTEMPTS,
+    initial_ranges: Any = None,
+    status_get: Callable[[str], ChunkOutcome] | None = None,
 ) -> dict:
     """Send every remaining fragment, resuming from ``start_offset`` and honoring retries.
 
     ``put`` receives ``(upload_url, start, end, total, chunk, content_type)`` and returns a
-    :class:`ChunkOutcome`; the concrete seam supplies it from the transport, so this function
-    holds no HTTP knowledge at all. A transport exception is retried up to ``max_attempts``
-    with the caller's backoff; an HTTP status other than ``200``/``201``/``202`` is a contract
-    failure and is reported immediately rather than replayed.
+    :class:`ChunkOutcome`. Transient/ambiguous failures are resolved by ``status_get`` before
+    another fragment is sent. The status reply must identify a committed item or report a
+    validated missing interval; an absent session does not prove a final write failed.
 
     Two bounds keep a broken server from turning this into an unbounded loop, and both scale
     with the transfer rather than with a magic fragment count:
@@ -394,7 +410,8 @@ def upload_chunks(
     """
     url = validate_upload_url(upload_url)
     total = len(payload)
-    offset = start_offset
+    offset, gap_end = ((start_offset, total - 1) if initial_ranges in (None, [])
+                       else _first_interval(initial_ranges, total))
     attempts = 0
     fragments = 0
     stalls = 0
@@ -402,7 +419,7 @@ def upload_chunks(
     max_fragments = min(MAX_SESSION_FRAGMENTS, expected_fragments + FRAGMENT_SLACK)
 
     while offset < total:
-        end = min(offset + chunk_size, total) - 1
+        end = min(offset + chunk_size - 1, gap_end)
         chunk = payload[offset : end + 1]
         fragments += 1
         if fragments > max_fragments:
@@ -417,19 +434,36 @@ def upload_chunks(
             )
         try:
             outcome = put(url, offset, end, total, chunk, content_type)
-        except Exception as exc:  # noqa: BLE001 - transport failures are retried, then reported
+        except Exception:  # noqa: BLE001 - response was lost; resolve through session state
+            outcome = None
+
+        if outcome is None or outcome.status in _RECONCILE_STATUSES:
             attempts += 1
-            if attempts >= max_attempts:
+            probe = status_get if status_get is not None else get_session_default
+            committed, missing = _reconcile_fragment(url, total, probe, sleep)
+            if committed is not None:
+                outcome = committed
+            elif missing is None:
+                # A completed session can disappear. A path lookup (especially for rename)
+                # cannot establish which version this PUT produced, so do not replay or cancel.
                 raise UploadSessionError(
                     "service_error",
-                    status=UPLOAD_SESSION_FAILED,
+                    status=UPLOAD_COMMIT_UNCERTAIN if end == gap_end else UPLOAD_SESSION_FAILED,
                     attempts=attempts,
                     expected_range=f"bytes {offset}-{end}/{total}",
-                ) from exc
-            sleep(min(2.0 * attempts, 8.0))
-            continue
+                )
+            elif attempts >= max_attempts:
+                raise UploadSessionError(
+                    "service_error", status=UPLOAD_SESSION_FAILED, attempts=attempts,
+                    expected_range=f"bytes {offset}-{end}/{total}",
+                )
+            else:
+                offset, gap_end = missing
+                sleep(min(2.0 * attempts, 8.0))
+                continue
+        else:
+            attempts = 0
 
-        attempts = 0
         if outcome.status in (200, 201):
             return {
                 "status": "uploaded",
@@ -437,18 +471,7 @@ def upload_chunks(
                 "item": _committed_item(outcome.item),
             }
         if outcome.status == 202:
-            reported = _first_offset(outcome.next_expected_ranges)
-            if reported is None or reported >= total:
-                # No usable resume point: a 202 that names no range (or one at or past the
-                # end) says nothing about what to send next. Resuming at zero here would
-                # re-upload every committed byte, so it is reported instead.
-                raise UploadSessionError(
-                    "service_error",
-                    status=UPLOAD_SESSION_INCOMPLETE,
-                    size_bytes=total,
-                    attempts=fragments,
-                    expected_range=f"bytes {offset}-{end}/{total}",
-                )
+            reported, gap_end = _first_interval(outcome.next_expected_ranges, total)
             if reported <= offset:
                 stalls += 1
                 if stalls >= MAX_STALLED_FRAGMENTS:
@@ -474,22 +497,39 @@ def upload_chunks(
     )
 
 
-def delete_session_default(upload_url: str) -> int:
-    """``DELETE`` an abandoned upload session; return the status, or ``0``. Never raises.
+def _reconcile_fragment(
+    url: str, total: int, probe: Callable[[str], ChunkOutcome], sleep: Callable[[float], None],
+) -> tuple[ChunkOutcome | None, tuple[int, int] | None]:
+    """Use a bounded status GET, never infer a commit from a missing session."""
+    for attempt in range(_MAX_STATUS_PROBES):
+        try:
+            outcome = probe(url)
+        except Exception:  # noqa: BLE001 - transport exception may include the URL
+            outcome = None
+        if outcome is not None and outcome.status in (200, 201, 202):
+            item = _committed_item(outcome.item)
+            if item is not None and isinstance(item.id, str) and item.id.strip():
+                return ChunkOutcome(200, item=item), None
+            try:
+                return None, _first_interval(outcome.next_expected_ranges, total)
+            except UploadSessionError:
+                return None, None
+        if outcome is not None and outcome.status not in _RECONCILE_STATUSES:
+            break
+        if attempt + 1 < _MAX_STATUS_PROBES:
+            sleep(float(attempt + 1))
+    return None, None
 
-    The URL is a bearer-equivalent capability: it is never logged, and no failure here may be
-    allowed to replace the transfer's own error.
-    """
-    import httpx
 
+def _session_http_client() -> httpx.Client:
+    return httpx.Client(follow_redirects=False, trust_env=False)
+
+
+def delete_session_default(upload_url: str, *, http_client: httpx.Client | None = None) -> int:
+    """DELETE an abandoned session without reading its body or leaking its URL."""
     try:
-        with httpx.Client(
-            timeout=httpx.Timeout(15.0, connect=5.0),
-            follow_redirects=False,
-            trust_env=False,
-        ) as http:
-            return http.delete(upload_url).status_code
-    except Exception:  # noqa: BLE001 - a best-effort cleanup
+        return _session_request("DELETE", upload_url, http_client=http_client).status
+    except UploadSessionError:
         return 0
 
 
@@ -512,29 +552,33 @@ def _upload_or_cancel(
     upload_url: str,
     *,
     payload: bytes,
-    start_offset: int,
+    initial_ranges: Any,
     chunk_size: int,
     content_type: str,
     put: Callable[..., Any],
     sleep: Callable[[float], None],
     cancel: Callable[[str], None],
+    status_get: Callable[[str], ChunkOutcome] | None,
 ) -> dict:
     """Run the chunk loop, cancelling the session if it ends in failure."""
     try:
         return upload_chunks(
             upload_url=upload_url,
             payload=payload,
-            start_offset=start_offset,
+            start_offset=0,
+            initial_ranges=initial_ranges,
             chunk_size=chunk_size,
             content_type=content_type,
             put=put,
             sleep=sleep,
+            status_get=status_get,
         )
-    except UploadSessionError:
-        try:
-            cancel(upload_url)
-        except Exception:  # noqa: BLE001 - cleanup never replaces the transfer's failure
-            pass
+    except UploadSessionError as exc:
+        if exc.status != UPLOAD_COMMIT_UNCERTAIN:
+            try:
+                cancel(upload_url)
+            except Exception:  # noqa: BLE001 - cleanup never replaces the transfer's failure
+                pass
         raise
 
 
@@ -552,7 +596,8 @@ def upload_file_session(
     execute: Callable[..., Any] = execution.execute_request,
     put: Callable[..., Any],
     sleep: Callable[[float], None],
-    cancel: Callable[[str], None] = None,
+    cancel: Callable[[str], None] | None = None,
+    status_get: Callable[[str], ChunkOutcome] | None = None,
 ) -> dict:
     """Upload exact bytes through a resumable session and report the committed item.
 
@@ -564,10 +609,9 @@ def upload_file_session(
     by an opaque ``item_id`` updates an existing item, and Graph documents that an update needs
     only the id: deriving a name from the id would ask Graph to rename the item to its own id.
 
-    A transfer that ends in failure cancels its session. Graph documents the ``DELETE`` for an
-    abandoned session, and a cancelled session does not linger holding a partially uploaded
-    temporary file; the cancellation is best-effort and can never replace the transfer's own
-    error.
+    A definitively abandoned transfer cancels its session without masking the original error.
+    An unresolved potential commit is not cancelled or replayed; the caller must check the
+    destination before starting a new upload.
     """
     from .files import decode_bounded_base64
 
@@ -588,25 +632,39 @@ def upload_file_session(
         conflict_behavior=behavior,
         execute=execute,
     )
-    result = _upload_or_cancel(
-        upload_url,
-        payload=payload,
-        start_offset=_first_offset(ranges) or 0,
-        chunk_size=size,
-        content_type=media_type,
-        put=put,
-        sleep=sleep,
-        cancel=cancel,
-    )
+    with ExitStack() as stack:
+        if put is put_chunk_default:
+            # Keep all fragment, status and cleanup requests on one isolated client. The
+            # streaming helper never sends even cookies learned by that client mid-session.
+            http = stack.enter_context(_session_http_client())
+            put = partial(put_chunk_default, http_client=http)
+            if status_get is None:
+                status_get = partial(get_session_default, http_client=http)
+            if cancel is cancel_upload_session:
+                cancel = partial(cancel_upload_session, delete=partial(delete_session_default, http_client=http))
+        result = _upload_or_cancel(
+            upload_url,
+            payload=payload,
+            initial_ranges=ranges,
+            chunk_size=size,
+            content_type=media_type,
+            put=put,
+            sleep=sleep,
+            cancel=cancel,
+            status_get=status_get,
+        )
     item = result.get("item")
+    web_url = getattr(item, "web_url", None)
+    # This optional browser link cannot be the upload capability or a token-bearing URL.
+    if not isinstance(web_url, str) or "?" in web_url or "#" in web_url or web_url == upload_url:
+        web_url = None
     return {
         "status": "uploaded",
         "size_bytes": result["size_bytes"],
         "content_type": media_type,
         "conflict_behavior": behavior,
-        "item_id": getattr(item, "id", None) if item is not None else None,
-        "web_url": getattr(item, "web_url", None) if item is not None else None,
-        "e_tag": getattr(item, "e_tag", None) if item is not None else None,
+        "web_url": web_url,
+        **upload_commit_fields(item),
     }
 
 
@@ -617,43 +675,67 @@ def put_chunk_default(
     total: int,
     chunk: bytes,
     content_type: str,
+    *,
+    http_client: httpx.Client | None = None,
 ) -> ChunkOutcome:
     """The production chunk seam: one pre-authorized ``PUT`` per fragment.
 
-    No tenant credential is attached -- the URL Graph returned is already authorized -- and the
-    fragment's ``Content-Range`` is what makes the request idempotent for its own byte window.
-    ``trust_env=False`` keeps ambient proxy/certificate configuration away from a
-    credential-bearing URL, the same posture the download transport takes. The read timeout
-    scales with the fragment so a 60 MiB chunk over a slow link is not cut off at a fixed 120 s.
+    No tenant credential is attached: the URL Graph returned is already authorized. The
+    operation timeout scales with the fragment so a large chunk over a slow link is not cut
+    off at a fixed 120 s. Replaying a window still requires evidence it is missing.
     """
-    import httpx
+    return _session_request(
+        "PUT", upload_url, chunk=chunk, timeout=max(120.0, len(chunk) / (128 * 1024)),
+        headers={"Content-Type": content_type, "Content-Range": f"bytes {start}-{end}/{total}"},
+        http_client=http_client,
+    )
 
-    headers = {
-        "Content-Type": content_type,
-        "Content-Range": f"bytes {start}-{end}/{total}",
-    }
-    read_timeout = max(120.0, len(chunk) / (128 * 1024))
-    with httpx.Client(
-        timeout=httpx.Timeout(read_timeout, connect=10.0),
-        follow_redirects=False,
-        trust_env=False,
-    ) as http:
-        response = http.put(upload_url, content=chunk, headers=headers)
-    if response.status_code == 202:
-        try:
-            body = response.json()
-        except ValueError:
-            body = {}
+
+def get_session_default(upload_url: str, *, http_client: httpx.Client | None = None) -> ChunkOutcome:
+    """GET the upload capability, not the authenticated Graph item or create endpoint."""
+    return _session_request("GET", upload_url, http_client=http_client)
+
+
+def _session_json(response: Any) -> Any:
+    if response.headers.get("Content-Encoding", "").strip().lower() not in ("", "identity"):
+        return None
+    length = response.headers.get("Content-Length", "")
+    if length.isascii() and length.isdecimal() and (len(length) > 20 or int(length) > _MAX_REPLY_BYTES):
+        return None
+    data = bytearray()
+    chunks = (response.content,) if response.is_stream_consumed else response.iter_raw()
+    for piece in chunks:
+        if len(piece) > _MAX_REPLY_BYTES - len(data):
+            return None
+        data.extend(piece)
+    try:
+        return json.loads(data)
+    except (ValueError, RecursionError):
+        return None
+
+
+def _session_request(
+    method: str, upload_url: str, *, chunk: bytes | None = None,
+    timeout: float = 15.0, headers: dict | None = None, http_client: httpx.Client | None = None,
+) -> ChunkOutcome:
+    validate_upload_url(upload_url)
+    try:
+        http_context = _session_http_client() if http_client is None else nullcontext(http_client)
+        extensions = {"timeout": httpx.Timeout(timeout, connect=10.0).as_dict()}
+        with http_context as http, preauthenticated_response(
+            http, method, upload_url, content=chunk, headers=headers, extensions=extensions,
+        ) as response:
+            status = response.status_code
+            if method == "DELETE" or status not in (200, 201, 202):
+                return ChunkOutcome(status)
+            body = _session_json(response)
+    except Exception:
+        # Even the direct seam must not render a request exception or capability URL.
+        raise UploadSessionError("service_error", status=UPLOAD_SESSION_FAILED) from None
+    if status == 202 or (method == "GET" and isinstance(body, Mapping) and "nextExpectedRanges" in body):
         raw = body.get("nextExpectedRanges") if isinstance(body, Mapping) else None
-        ranges = [str(value) for value in raw] if isinstance(raw, list) else []
-        return ChunkOutcome(status=202, next_expected_ranges=ranges)
-    if response.status_code in (200, 201):
-        try:
-            body = response.json()
-        except ValueError:
-            body = None
-        return ChunkOutcome(status=response.status_code, item=_committed_drive_item(body))
-    return ChunkOutcome(status=response.status_code)
+        return ChunkOutcome(status, next_expected_ranges=raw if isinstance(raw, list) else [])
+    return ChunkOutcome(status, item=_committed_drive_item(body))
 
 
 def _session_name(address: str, *, drive_item_id: Any, path: Any) -> str | None:

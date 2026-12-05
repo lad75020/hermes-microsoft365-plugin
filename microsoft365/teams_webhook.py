@@ -41,6 +41,7 @@ from .teams_inbound import (
     ConversationRegistry,
     InboundDecision,
     InboundTeamsError,
+    SigningKeys,
     VerifySignature,
     admit_activity,
 )
@@ -59,6 +60,7 @@ ALLOWED_MEDIA_TYPES = ("application/json",)
 _REASONS = {
     400: "invalid_request",
     401: "unauthorized",
+    403: "forbidden",
     404: "not_found",
     405: "method_not_allowed",
     411: "length_required",
@@ -121,6 +123,8 @@ def _http_status_for(exc: GraphError) -> int:
     if category == "authentication_required":
         # Malformed, forged, expired, wrong audience, wrong issuer: all the same answer.
         return 401
+    if category == "permission_denied":
+        return 403
     if category == "validation_error":
         return 400
     # A configuration failure is ours to fix, and a retry after fixing it should succeed.
@@ -131,7 +135,7 @@ def build_application(
     *,
     registry: ConversationRegistry,
     audience: str,
-    keys: Iterable[Mapping] | None = None,
+    keys: SigningKeys | None = None,
     verify_signature: VerifySignature | None = None,
     issuers: Iterable[str] = BOT_FRAMEWORK_ISSUERS,
     leeway_seconds: int = DEFAULT_LEEWAY_SECONDS,
@@ -163,7 +167,9 @@ def build_application(
     if not path.startswith("/"):
         raise ValueError("path must be an absolute path")
 
+    # Static iterables can be one-shot; callable key sources are still resolved per request.
     allowed_issuers = tuple(issuers)
+    signing_keys = keys if keys is None or callable(keys) else tuple(keys)
 
     def application(environ: dict, start_response: Callable) -> list[bytes]:
         try:
@@ -171,7 +177,7 @@ def build_application(
                 environ,
                 registry=registry,
                 audience=audience,
-                keys=keys,
+                keys=signing_keys,
                 verify_signature=verify_signature,
                 issuers=allowed_issuers,
                 leeway_seconds=leeway_seconds,

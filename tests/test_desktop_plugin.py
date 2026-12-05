@@ -34,7 +34,7 @@ def test_permission_helper_renders_truthful_sanitized_capability_details():
     source = PLUGIN.read_text(encoding="utf-8")
     for text in (
         "sanitizeCapabilityRow", "CapabilityHelper", 'jsx("details",', 'jsx("summary",',
-        "Permissões exatas", "Modo configurado", "Executável", "Status de autenticação",
+        "Modo configurado", "Executável", "Status de autenticação",
         "Status de implementação", "capabilityChecklist", "readOnly: true", "textarea",
     ):
         assert text in source
@@ -45,6 +45,32 @@ def test_permission_helper_renders_truthful_sanitized_capability_details():
     assert "row.operation" in source
     assert "row.write" in source
     assert "row.status" in source
+
+
+def test_permission_helper_labels_display_and_checklist_by_permission_kind():
+    source = PLUGIN.read_text(encoding="utf-8")
+    helpers = source[source.index("function textStyle"):source.index("function Microsoft365Page")]
+    script = """
+const assert = require('node:assert/strict');
+const jsx = (type, props) => ({ type, ...props });
+""" + helpers + """
+for (const [mode, kind, permission, label] of [
+  ['application', 'application_role', 'Chat.Read.All', 'Funções de aplicativo'],
+  ['delegated', 'delegated_scope', 'Chat.Read', 'Escopos delegados'],
+]) {
+  const item = {
+    service: 'teams', operation: 'read_chat_messages', permissions: [permission],
+    permission_kind: kind, write: false, status: {},
+  };
+  const panel = CapabilityHelper({item, mode}).children[1].children;
+  const expected = `${label}: ${permission}`;
+  assert(panel.some(element => element.children === expected));
+  const checklist = panel.find(element => element.type === 'label').children[1].value;
+  assert(checklist.split('\\n').includes(expected));
+}
+"""
+    result = subprocess.run(["node", "-"], input=script, capture_output=True, text=True, check=False)
+    assert result.returncode == 0, result.stderr
 
 
 def test_permission_helper_does_not_render_identifiers_or_claim_approval():

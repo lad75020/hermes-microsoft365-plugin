@@ -4,10 +4,18 @@ from __future__ import annotations
 from dataclasses import asdict
 from typing import Iterable
 
-from .contract import OPERATIONS, OPERATION_REGISTRY, Settings, operation_status
+from .contract import OPERATIONS, OPERATION_REGISTRY, OperationDefinition, Settings, operation_status
 
 SECRET_ENV_NAME = "MICROSOFT365_CLIENT_SECRET"  # pragma: allowlist secret
 
+
+def operation_permissions(definition: OperationDefinition, mode: str) -> dict[str, str | list[str] | None]:
+    """Project only the permissions declared for the given authentication mode."""
+    support = definition.support_for(mode)
+    return {
+        "permissions": list(support.permissions) if support is not None else [],
+        "permission_kind": support.permission_kind if support is not None else None,
+    }
 
 def _secret_presence() -> tuple[bool, str | None]:
     try:
@@ -20,13 +28,13 @@ def _secret_presence() -> tuple[bool, str | None]:
         return False, type(exc).__name__
 
 
-def _requirements(settings: Settings, selected: list[str]) -> dict[str, bool]:
+def _requirements(selected: list[str]) -> dict[str, bool]:
     """Derive identity requirements from the selected operation registry rows."""
     definitions = [OPERATION_REGISTRY[key] for key in selected]
-    application = settings.authentication_mode == "application"
+    needs_client = bool(selected)
     return {
-        "tenant_id": application and bool(selected),
-        "client_id": application and bool(selected),
+        "tenant_id": needs_client,
+        "client_id": needs_client,
         "user_id": any("user_id" in definition.required_identifiers for definition in definitions),
     }
 
@@ -81,12 +89,12 @@ def build_preflight(
             evidence = ()
         statuses[key] = {
             **asdict(status),
-            "permissions": list(definition.permissions),
+            **operation_permissions(definition, settings.authentication_mode),
             "write": definition.write,
             "remote_verification": remote_verification,
             "remote_verification_evidence": list(evidence),
         }
-    requirements = _requirements(settings, selected)
+    requirements = _requirements(selected)
     configured = {
         "tenant_id": bool(settings.tenant_id.strip()),
         "client_id": bool(settings.client_id.strip()),

@@ -463,6 +463,7 @@ def reconcile_drive_item(
     expected_name: str | None = None,
     expected_id: str | None = None,
     expected_etag: Any = None,
+    require_commit_version: bool = False,
     attempts: int = DEFAULT_RECONCILE_ATTEMPTS,
     execute: Callable[..., Any] = execution.execute_request,
     sleep: Callable[[float], None] | None = None,
@@ -473,7 +474,17 @@ def reconcile_drive_item(
     contradicts the claim, so re-reading would only delay reporting an incident. Only an item
     that has not appeared yet (``None``) is worth another attempt.
     """
-    from .files import _empty_configuration, _item_builder, _request_adapter
+    from .files import TransferError, _empty_configuration, _item_builder, _request_adapter, validate_drive_item_id
+
+    if require_commit_version:
+        try:
+            drive_item_id = validate_drive_item_id(expected_id)
+        except TransferError:
+            return Reconciliation(UNVERIFIED, reason="upload_receipt_has_no_committed_identity", attempts=0)
+        expected_tags = _declared_tags(expected_etag)
+        if not expected_tags:
+            return Reconciliation(UNVERIFIED, reason="upload_receipt_has_no_committed_version", attempts=0)
+        path = None
 
     drive = validate_drive_id(drive_id)
     address = drive_item_address(drive_item_id=drive_item_id, path=path, identifier=identifier)
@@ -507,6 +518,11 @@ def reconcile_drive_item(
                 )
             _wait(sleep, read_attempts)
             continue
+
+        if require_commit_version:
+            tags = _etag(item) or {}
+            if any(name not in tags for name in expected_tags):
+                return Reconciliation(UNVERIFIED, reason="readback_has_no_committed_version", attempts=read_attempts)
 
         verdict = compare(
             item,

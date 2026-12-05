@@ -443,7 +443,7 @@ def _drive_item(
     name: str = "small.bin",
     size: int,
     etag: str = "etag-1",
-    download_url: str = "https://blob.example.test/download",
+    download_url: str = "https://tenant.sharepoint.com/download",
 ):
     """A ``DriveItem`` carrying the identity/URL fields the small-file path reads."""
     from msgraph.generated.models.drive_item import DriveItem
@@ -537,7 +537,7 @@ def test_a_preauthenticated_body_must_arrive_unencoded():
     try:
         with pytest.raises(DownloadRangeError) as exc:
             fetch_preauthenticated(
-                "https://blob.example.test/download", size=len(payload), http_client=client
+                "https://tenant.sharepoint.com/download", size=len(payload), http_client=client
             )
     finally:
         client.close()
@@ -550,12 +550,17 @@ def test_an_oversized_streamed_body_is_stopped_within_one_read_chunk():
     size = SMALL_DOWNLOAD_BUDGET_BYTES
     body = b"x" * (size + READ_CHUNK_BYTES * 8)
 
+    class RawChunks(httpx.SyncByteStream):
+        def __iter__(self):
+            for position in range(0, len(body), READ_CHUNK_BYTES):
+                yield body[position:position + READ_CHUNK_BYTES]
+
     def handler(request: httpx.Request) -> httpx.Response:
         # A streamed body with no Content-Length: only the bounded read can stop it.
         return httpx.Response(
             206,
             headers={"Content-Range": f"bytes 0-{size - 1}/{size}"},
-            stream=httpx.ByteStream(body),
+            stream=RawChunks(),
         )
 
     client = httpx.Client(
@@ -564,7 +569,7 @@ def test_an_oversized_streamed_body_is_stopped_within_one_read_chunk():
     try:
         with pytest.raises(DownloadRangeError) as exc:
             fetch_preauthenticated(
-                "https://blob.example.test/download", size=size, http_client=client
+                "https://tenant.sharepoint.com/download", size=size, http_client=client
             )
     finally:
         client.close()
@@ -789,7 +794,7 @@ def test_a_slow_drip_body_is_stopped_by_the_total_deadline():
 
     client = _streamed_response(body, size=size)
     try:
-        with client.stream("GET", "https://blob.example.test/x") as response:
+        with client.stream("GET", "https://tenant.sharepoint.com/x") as response:
             with pytest.raises(DownloadRangeError) as caught:
                 _bounded_body(response, limit_bytes=size * 2, clock=clock)
     finally:
@@ -827,7 +832,7 @@ def test_an_unexpected_transport_exception_leaves_as_a_sanitized_refusal():
     )
     try:
         with pytest.raises(DownloadRangeError) as caught:
-            fetch_preauthenticated("https://blob.example.test/x", size=16, http_client=client)
+            fetch_preauthenticated("https://tenant.sharepoint.com/x", size=16, http_client=client)
     finally:
         client.close()
     assert caught.value.status == "range_failed"

@@ -365,9 +365,8 @@ def _todo_task_write_model(case: str, fields):
     """Build the real generated ``TodoTask`` a To Do write sends.
 
     The field policy lives in ``microsoft365/contract.py``, so a field the endpoint does not
-    accept is refused before the SDK is reached, and the model is built from real generated
-    values only: ``status`` is mapped to its enum member, and the model-valued fields are
-    type-checked so a plain string cannot reach the serializer as an attribute error.
+    accept is refused before the SDK is reached. Status is mapped to its enum member,
+    and offset-bearing due date strings become UTC ``DateTimeTimeZone`` values.
     """
     from msgraph.generated.models.date_time_time_zone import DateTimeTimeZone
     from msgraph.generated.models.item_body import ItemBody
@@ -380,8 +379,23 @@ def _todo_task_write_model(case: str, fields):
         accepted["title"] = _required(accepted["title"], "title")
     if "body" in accepted and not isinstance(accepted["body"], ItemBody):
         raise ValueError(f"body of {case} must be an ItemBody")
-    if "due_date_time" in accepted and not isinstance(accepted["due_date_time"], DateTimeTimeZone):
-        raise ValueError(f"due_date_time of {case} must be a DateTimeTimeZone")
+    if "due_date_time" in accepted:
+        due = accepted["due_date_time"]
+        if isinstance(due, str):
+            from datetime import timezone
+            from .validation import parse_task_timestamp
+
+            parsed = parse_task_timestamp("due_date_time", due)
+            try:
+                utc = parsed.astimezone(timezone.utc).replace(tzinfo=None)
+            except OverflowError:
+                raise ValueError("due_date_time is outside the representable UTC range") from None
+            due = DateTimeTimeZone(date_time=utc.isoformat(), time_zone="UTC")
+        if not isinstance(due, DateTimeTimeZone):
+            raise ValueError(f"due_date_time of {case} must be a DateTimeTimeZone or a timestamp")
+        if not isinstance(due.time_zone, str) or not due.time_zone.strip():
+            raise ValueError(f"due_date_time of {case}: time_zone is required")
+        accepted["due_date_time"] = due
     if "status" in accepted:
         accepted["status"] = todo_task_status(accepted["status"])
     return TodoTask(**accepted)
@@ -436,6 +450,9 @@ def build_write_request_information(
     transaction_id: str = "",
     title: str = "",
     due_date_time=None,
+    start_date_time=None,
+    percent_complete=None,
+    priority=None,
     status=None,
     save_to_sent_items=None,
     etag: str = "",
@@ -531,25 +548,35 @@ def build_write_request_information(
         )
     if case == "planner_create_tasks":
         from msgraph.generated.models.planner_task import PlannerTask
+        from .validation import parse_task_timestamp
 
-        builder = client.planner.tasks
-        return builder.to_post_request_information(
+        return client.planner.tasks.to_post_request_information(
             PlannerTask(
                 plan_id=_required(plan_id, "plan_id"),
                 bucket_id=_required(bucket_id, "bucket_id"),
                 title=_required(title, "title"),
+                due_date_time=(parse_task_timestamp("due_date_time", due_date_time)
+                               if due_date_time is not None else None),
+                start_date_time=(parse_task_timestamp("start_date_time", start_date_time)
+                                 if start_date_time is not None else None),
+                percent_complete=percent_complete,
+                priority=priority,
             ),
             RequestConfiguration(headers=_headers()),
         )
     if case == "planner_update_tasks":
         from msgraph.generated.models.planner_task import PlannerTask
+        from .validation import parse_task_timestamp
 
         builder = client.planner.tasks.by_planner_task_id(_required(planner_task_id, "planner_task_id"))
         if not str(etag or "").strip():
             raise ValueError("etag is required for planner_update_tasks")
+        model = _partial_model(PlannerTask, update_fields, case)
+        for name in ("due_date_time", "start_date_time"):
+            if name in update_fields:
+                setattr(model, name, parse_task_timestamp(name, update_fields[name]))
         return builder.to_patch_request_information(
-            _partial_model(PlannerTask, update_fields, case),
-            RequestConfiguration(headers=_headers(**{"If-Match": etag})),
+            model, RequestConfiguration(headers=_headers(**{"If-Match": etag})),
         )
     if case == "teams_send_messages":
         from msgraph.generated.models.chat_message import ChatMessage
@@ -759,7 +786,10 @@ def sharepoint_single_request_options():
     from kiota_http.middleware.options.redirect_handler_option import RedirectHandlerOption
     from kiota_http.middleware.options.retry_handler_option import RetryHandlerOption
 
-    return [RetryHandlerOption(max_retries=0), RedirectHandlerOption(should_redirect=False)]
+    return [
+        RetryHandlerOption(max_retries=0, should_retry=False),
+        RedirectHandlerOption(should_redirect=False),
+    ]
 
 
 def sharepoint_write_configuration(etag=None):

@@ -4,12 +4,27 @@ from __future__ import annotations
 import base64
 from dataclasses import asdict, dataclass
 from datetime import datetime
-from typing import Any, Mapping
+from itertools import chain, islice
+from typing import Any, Iterable, Mapping
 from uuid import UUID
 
-from .errors import GraphError, is_sensitive_key, is_structural_key, to_graph_error
+from .errors import (
+    GraphError,
+    is_capability_annotation_key,
+    is_sensitive_key,
+    is_structural_key,
+    to_graph_error,
+)
 
 _MAX_EXPANDED_FIELD_ENTRIES = 100
+# Ceilings per result (including collection pages), not per row. Mapping keys count
+# toward text; containers and values count as nodes. Binary carriers keep exact bytes.
+_MAX_RESULT_CHARS = 200_000
+_MAX_RESULT_NODES = 20_000
+_MAX_KEY_CHARS = 256
+_TRUNCATED = "[TRUNCATED]"
+_TEXT_SUFFIX = "..." + _TRUNCATED
+_OMITTED = object()
 
 _COLUMN_METADATA = ("description", "column_group", "hidden", "indexed", "read_only",
                     "required", "enforce_unique_values")
@@ -65,31 +80,23 @@ def normalize_collection_page(
     max_items: int = 100,
     max_string: int = 4000,
 ) -> dict:
-    """Normalize a graph collection page (or several pages) into one stable envelope.
+    """Normalize a page and its metadata under one budget, consuming rows lazily.
 
-    Pagination needs the collection-level fields -- ``value``, ``@odata.count`` and
-    ``@odata.nextLink`` -- *and* every per-item guarantee :func:`normalize_result` already
-    provides (secret redaction, bounded strings, binary artifacts outside string
-    truncation). Items are therefore normalized one by one with that same function instead
-    of being copied into a second, weaker normalizer.
-
-    Only a link the caller has already validated belongs in ``next_link``: this function
-    reports what it is given and does not decide whether a continuation is safe. The
-    envelope is display/storage data -- the authoritative continuation is the paginator's
-    own report, because a very long link is truncated here by ``max_string``.
+    Only validated continuation links belong here. The paginator owns the authoritative
+    link; the display copy here can be truncated like any other string.
     """
-    items = [] if values is None else list(values)
-    envelope: dict = {
-        "value": [
-            normalize_result(item, max_items=max_items, max_string=max_string)
-            for item in items[:max_items]
-        ]
-    }
+    normalizer = _Normalizer(max_items, max_string, max_depth=8)
+    # Reserve the envelope and its value list before adding metadata. Normalize metadata
+    # first so an oversized row collection cannot crowd out its count or continuation.
+    normalizer.take(nodes=2, chars=len("value"))
+    envelope: dict = {"value": []}
     if odata_count is not None:
-        envelope["@odata.count"] = normalize_result(odata_count, max_items=max_items, max_string=max_string)
+        normalizer.put(envelope, "@odata.count", odata_count, depth=0)
     if next_link:
-        envelope["@odata.nextLink"] = normalize_result(next_link, max_items=max_items, max_string=max_string)
-    return envelope
+        normalizer.put(envelope, "@odata.nextLink", next_link, depth=0)
+    if values is not None and not normalizer.exhausted:
+        envelope["value"] = normalizer.sequence(values, depth=0, field_values=False)
+    return normalizer.finish(envelope)
 
 
 def normalize_result(
@@ -98,111 +105,227 @@ def normalize_result(
     max_items: int = 100,
     max_string: int = 4000,
     max_depth: int = 8,
-    _depth: int = 0,
-    _seen: set[int] | None = None,
     _field_values: bool = False,
 ) -> Any:
-    if isinstance(value, BinaryResult):
-        # Base64 is an integrity-bearing transport field, not display text.
-        return {key: item for key, item in asdict(value).items() if item is not None}
-    if isinstance(value, GraphError):
-        return value.to_result()
-    if isinstance(value, BaseException):
-        # A raw SDK/Graph/Azure exception is never rendered as text: it goes through the
-        # canonical taxonomy, which never copies its message, headers, body or request.
-        return to_graph_error(value).to_result()
-    if _seen is None:
-        _seen = set()
-    if _depth > max_depth:
-        return "[TRUNCATED]"
-    if value is None or type(value) in {bool, int, float}:
-        return value
-    if _field_values:
-        # Kiota parses date/time and UUID strings in additional data into Python scalars.
-        if isinstance(value, datetime):
-            timestamp = value.isoformat()
-            return timestamp[:-6] + "Z" if timestamp.endswith("+00:00") else timestamp
-        if isinstance(value, UUID):
-            return str(value)
-    if isinstance(value, str):
-        return value if len(value) <= max_string else value[:max_string] + "...[TRUNCATED]"
-    if isinstance(value, (bytes, bytearray, memoryview)):
-        return {"type": "bytes", "size": len(value)}
+    """Return sanitized JSON-shaped data, with a marker when content was omitted."""
+    normalizer = _Normalizer(max_items, max_string, max_depth)
+    return normalizer.finish(normalizer.walk(value, depth=0, field_values=_field_values))
 
-    identity = id(value)
-    if identity in _seen:
-        return "[CYCLE]"
-    _seen.add(identity)
-    try:
-        def recurse(item, *, field_values=_field_values):
-            return normalize_result(
-                item,
-                max_items=_MAX_EXPANDED_FIELD_ENTRIES if field_values else max_items,
-                max_string=max_string,
-                max_depth=max_depth,
-                _depth=_depth + 1,
-                _seen=_seen,
-                _field_values=field_values,
-            )
-        if isinstance(value, Mapping):
-            output = {}
-            for key, item in list(value.items())[:max_items]:
-                # Redaction rules live in the canonical taxonomy module, so the error path
-                # and the result path can never drift apart.
-                output[str(key)] = (
-                    "[REDACTED]" if is_sensitive_key(key) or is_structural_key(key) else recurse(item)
-                )
-            return output
-        if isinstance(value, (list, tuple, set)):
-            return [recurse(item) for item in list(value)[:max_items]]
 
-        output = {}
+@dataclass(frozen=True)
+class _FieldEntries:
+    """Lazy list-item field overlay; do not copy all columns to insert a fallback ID."""
+
+    items: Iterable[tuple[Any, Any]]
+
+
+class _Normalizer:
+    def __init__(self, max_items: int, max_string: int, max_depth: int):
+        self.max_items = max(0, min(max_items, _MAX_RESULT_NODES))
+        self.max_string = max(0, max_string)
+        self.max_depth = max_depth
+        # A non-scalar result can always report omissions without exceeding either cap.
+        self.nodes = _MAX_RESULT_NODES - 1
+        self.chars = _MAX_RESULT_CHARS - len(_TRUNCATED)
+        self.truncated = False
+        self.exhausted = False
+        self.seen: set[int] = set()
+
+    def take(self, *, nodes: int = 0, chars: int = 0) -> bool:
+        if self.exhausted or nodes > self.nodes or chars > self.chars:
+            self.truncated = self.exhausted = True
+            return False
+        self.nodes -= nodes
+        self.chars -= chars
+        return True
+
+    def finish(self, result: Any) -> Any:
+        if result is _OMITTED:
+            return _TRUNCATED
+        if self.truncated:
+            if isinstance(result, dict):
+                result[_TRUNCATED] = True
+            elif isinstance(result, list):
+                result.append(_TRUNCATED)
+        return result
+
+    def fixed_text(self, text: str) -> Any:
+        """Charge internal markers without applying user-specified value truncation."""
+        return text if self.take(chars=len(text)) else _OMITTED
+
+    def text(self, value: str) -> Any:
+        if len(value) <= min(self.max_string, self.chars):
+            return self.fixed_text(value)
+        if self.chars < len(_TEXT_SUFFIX):
+            self.take(chars=len(_TEXT_SUFFIX))
+            return _OMITTED
+        limit = min(self.max_string, self.chars - len(_TEXT_SUFFIX))
+        result = self.fixed_text(value[:limit] + _TEXT_SUFFIX)
+        if limit < min(self.max_string, len(value)):
+            self.exhausted = self.truncated = True
+        return result
+
+    def limited(self, values: Iterable, field_values: bool):
+        """Yield the bounded prefix and inspect at most one extra item for omissions."""
+        limit = _MAX_EXPANDED_FIELD_ENTRIES if field_values else self.max_items
+        items = enumerate(islice(values, limit + 1))
+        while not self.exhausted:
+            entry = next(items, None)
+            if entry is None:
+                return
+            index, item = entry
+            if index == limit:
+                self.truncated = True
+                return
+            yield item
+
+    def sequence(self, values: Iterable, depth: int, field_values: bool) -> list:
+        output = []
+        for item in self.limited(values, field_values):
+            rendered = self.walk(item, depth, field_values)
+            if rendered is not _OMITTED:
+                output.append(rendered)
+        return output
+
+    def put(self, output: dict, key: str, value: Any, depth: int, field_values: bool = False, *, redact=False):
+        if not self.take(chars=len(key)):
+            return
+        if redact:
+            rendered = self.fixed_text("[REDACTED]") if self.take(nodes=1) else _OMITTED
+        else:
+            rendered = self.walk(value, depth, field_values)
+        if rendered is not _OMITTED:
+            output[key] = rendered
+
+    def mapping(self, items: Iterable, depth: int, field_values: bool) -> dict:
+        output: dict = {}
+        for key, item in self.limited(items, field_values):
+            # Skip overlong keys instead of clipping them into collisions or changing
+            # which annotation/credential rules apply. Never stringify arbitrary objects.
+            if isinstance(key, str) and len(key) <= _MAX_KEY_CHARS:
+                key = label = str.__str__(key)
+            elif isinstance(key, bytes) and len(key) <= _MAX_KEY_CHARS:
+                key = bytes.__bytes__(key)
+                label = str(key)
+            elif type(key) in {int, float, bool, type(None)} and not (
+                type(key) is int and key.bit_length() > _MAX_KEY_CHARS * 3
+            ):
+                label = str(key)
+            else:
+                label = None
+            if label is None or len(label) > _MAX_KEY_CHARS:
+                self.truncated = True
+                self.take(nodes=1)
+                continue
+            # Capability annotations are omitted entirely; other canonical rules preserve
+            # the field name but replace its value.
+            if is_capability_annotation_key(key):
+                self.take(nodes=1)
+                continue
+            self.put(output, label, item, depth, field_values,
+                     redact=is_sensitive_key(key) or is_structural_key(key))
+        return output
+
+    def walk(self, value: Any, depth: int, field_values: bool) -> Any:
+        if isinstance(value, BinaryResult):
+            # Count nodes, but never pass an integrity-bearing carrier through text rules.
+            result = {key: item for key, item in asdict(value).items() if item is not None}
+            return result if self.take(nodes=1 + len(result)) else _OMITTED
+        if not self.take(nodes=1):
+            return _OMITTED
+        if depth > self.max_depth:
+            return self.fixed_text(_TRUNCATED)
+        if isinstance(value, (GraphError, BaseException)):
+            # Never render SDK exception strings, headers, bodies or request objects.
+            error = value if isinstance(value, GraphError) else to_graph_error(value)
+            return self.metadata(error.to_result(), depth)
+        if value is None or type(value) in {bool, int, float}:
+            return value
+        if field_values:
+            # Kiota parses date/time and UUID strings in additional data into Python scalars.
+            if isinstance(value, datetime):
+                timestamp = value.isoformat()
+                return self.text(timestamp[:-6] + "Z" if timestamp.endswith("+00:00") else timestamp)
+            if isinstance(value, UUID):
+                return self.text(str(value))
+        if isinstance(value, str):
+            return self.text(value)
+        if isinstance(value, (bytes, bytearray, memoryview)):
+            return self.metadata({"type": "bytes", "size": len(value)}, depth)
+
+        identity = id(value)
+        if identity in self.seen:
+            return self.fixed_text("[CYCLE]")
+        self.seen.add(identity)
+        try:
+            if isinstance(value, Mapping):
+                return self.mapping(value.items(), depth + 1, field_values)
+            if isinstance(value, _FieldEntries):
+                return self.mapping(value.items, depth + 1, field_values)
+            if isinstance(value, (list, tuple, set)):
+                return self.sequence(value, depth + 1, field_values)
+            return self.model(value, depth + 1, field_values)
+        finally:
+            self.seen.discard(identity)
+
+    def metadata(self, values: dict, depth: int) -> dict:
+        """Count synthesized fields without treating them as arbitrary input entries."""
+        output: dict = {}
+        for key, value in values.items():
+            self.put(output, key, value, depth + 1)
+        return output
+
+    def model(self, value: Any, depth: int, field_values: bool) -> dict:
+        output: dict = {}
+
+        def put(key, item, *, expanded=field_values):
+            self.put(output, key, item, depth, expanded)
+
         if hasattr(value, "value"):
-            output["value"] = recurse(getattr(value, "value") or [])
+            put("value", getattr(value, "value") or [])
         if getattr(value, "odata_count", None) is not None:
-            output["@odata.count"] = recurse(value.odata_count)
+            put("@odata.count", value.odata_count)
         if getattr(value, "odata_next_link", None):
-            output["@odata.nextLink"] = recurse(value.odata_next_link)
+            put("@odata.nextLink", value.odata_next_link)
         for field_name in _MODEL_FIELDS:
-            if hasattr(value, field_name):
-                item = getattr(value, field_name)
-                if item is not None:
-                    output[field_name] = recurse(item)
+            if (item := getattr(value, field_name, None)) is not None:
+                put(field_name, item)
         if type(value).__name__ == "ColumnDefinition":
             from msgraph.generated.models.column_definition import ColumnDefinition
 
             if isinstance(value, ColumnDefinition):
                 for name in _COLUMN_METADATA:
                     if (metadata := getattr(value, name)) is not None:
-                        output[name] = recurse(metadata)
+                        put(name, metadata)
                 if value.type is not None:
-                    output["type"] = recurse(value.type.value)
+                    put("type", value.type.value)
                 else:
                     # List columns often expose their type only via the facet.
                     facet = next((name for name in _COLUMN_FACETS if getattr(value, name) is not None), None)
                     if facet is not None:
-                        output["type"] = facet
+                        put("type", facet)
                 if value.choice is not None and value.choice.choices is not None:
-                    output["choices"] = recurse(value.choice.choices, field_values=True)
+                    put("choices", value.choice.choices, expanded=True)
+        if type(value).__name__ == "DriveItem":
+            from msgraph.generated.models.drive_item import DriveItem
+
+            if isinstance(value, DriveItem) and isinstance(value.e_tag, str):
+                put("e_tag", value.e_tag)
         if type(value).__name__ == "ListItem":
             from msgraph.generated.models.list_item import ListItem
 
             if isinstance(value, ListItem):
                 etag = value.e_tag or (value.additional_data or {}).get("@odata.etag")
                 if isinstance(etag, str) and etag:
-                    output["etag"] = recurse(etag)
+                    put("etag", etag)
                 if value.fields is not None:
-                    field_values = dict(value.fields.additional_data or {})
-                    if value.fields.id is not None:
-                        field_values.setdefault("id", value.fields.id)
-                    # The collection's row budget does not limit the columns of a row.
-                    output["fields"] = recurse(field_values, field_values=True)
+                    fields = value.fields.additional_data or {}
+                    fallback = (("id", value.fields.id),) if value.fields.id is not None and "id" not in fields else ()
+                    # Collection row limits do not limit the columns of an individual row.
+                    put("fields", _FieldEntries(chain(fields.items(), fallback)), expanded=True)
         if hasattr(value, "additional_data"):
-            output["additional_data"] = recurse(getattr(value, "additional_data") or {})
-        if output:
-            return output
-        # Unknown model objects may expose secrets, tokens or URLs through __str__.
-        # Return only a bounded structural marker rather than invoking user code.
-        return {"type": type(value).__name__[:100] or "unknown"}
-    finally:
-        _seen.discard(identity)
+            put("additional_data", getattr(value, "additional_data") or {})
+        if not output and not self.exhausted:
+            # Unknown objects may expose secrets via __str__; emit only a bounded type name.
+            put("type", type(value).__name__[:100] or "unknown")
+        return output

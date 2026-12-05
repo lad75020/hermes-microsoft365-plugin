@@ -21,7 +21,7 @@ ADDRESS = "root:/reports/q3.txt:"
 ENCODED_ADDRESS_PATH = "/drives/drive-1/items/root%3A%2Freports%2Fq3.txt%3A"
 DRIVE = "drive-1"
 SENTINEL = "upload-url-secret-sentinel"  # pragma: allowlist secret
-SESSION_URL = "https://upload.contoso.invalid/session"
+SESSION_URL = "https://tenant.sharepoint.com/session"
 #: A pre-authenticated Graph session URL is itself a bearer-equivalent secret; it is used as a
 #: sentinel here to prove it never escapes the module.
 SESSION_URL_SENTINEL = f"{SESSION_URL}?tempauth={SENTINEL}"  # pragma: allowlist secret
@@ -104,20 +104,20 @@ def test_a_credential_bearing_session_url_is_refused():
     """Built at runtime: the scanner flags any ``user:pass@`` literal, and this is not a secret."""
     userinfo = f"{'some' + 'user'}:{'some' + 'placeholder'}"
     with pytest.raises(upload_session.UploadSessionError) as caught:
-        upload_session.validate_upload_url(f"https://{userinfo}@upload.contoso.invalid/s")
+        upload_session.validate_upload_url(f"https://{userinfo}@tenant.sharepoint.com/s")
     # The sanitized taxonomy message is fixed text; the raw detail stays in __cause__.
     assert str(caught.value)
     assert caught.value.status == upload_session.INVALID_UPLOAD_URL
 
 
 def test_upload_url_must_be_an_absolute_https_url_without_credentials():
-    assert upload_session.validate_upload_url("https://upload.contoso.invalid/s").endswith("/s")
+    assert upload_session.validate_upload_url("https://tenant.sharepoint.com/s").endswith("/s")
     for bad in (
-        "http://upload.contoso.invalid/s",
-        "//upload.contoso.invalid/s",
-        "upload.contoso.invalid",
-        " https://upload.contoso.invalid/s",
-        "https://upload.contoso.invalid/s\n",
+        "http://tenant.sharepoint.com/s",
+        "//tenant.sharepoint.com/s",
+        "tenant.sharepoint.com",
+        " https://tenant.sharepoint.com/s",
+        "https://tenant.sharepoint.com/s\n",
         None,
         "",
     ):
@@ -186,6 +186,7 @@ def test_a_failed_transfer_never_leaks_the_pre_authenticated_upload_url():
             content_type="text/plain",
             put=put,
             sleep=lambda _seconds: None,
+            status_get=lambda _: upload_session.ChunkOutcome(200, ["0-"]),
             max_attempts=2,
         )
 
@@ -201,7 +202,7 @@ def test_upload_chunks_sends_every_fragment_with_its_content_range():
     recorder = ChunkRecorder()
 
     result = upload_session.upload_chunks(
-        upload_url="https://upload.contoso.invalid/s",
+        upload_url="https://tenant.sharepoint.com/s",
         payload=payload,
         start_offset=0,
         chunk_size=320 * 1024,
@@ -224,7 +225,7 @@ def test_upload_chunks_resumes_from_the_range_graph_still_expects():
     recorder = ChunkRecorder()
 
     result = upload_session.upload_chunks(
-        upload_url="https://upload.contoso.invalid/s",
+        upload_url="https://tenant.sharepoint.com/s",
         payload=payload,
         start_offset=320 * 1024,
         chunk_size=320 * 1024,
@@ -251,7 +252,7 @@ def test_upload_chunks_follows_a_mid_transfer_range_correction():
 
     with pytest.raises(upload_session.UploadSessionError) as caught:
         upload_session.upload_chunks(
-            upload_url="https://upload.contoso.invalid/s",
+            upload_url="https://tenant.sharepoint.com/s",
             payload=payload,
             start_offset=0,
             chunk_size=320 * 1024,
@@ -278,7 +279,7 @@ def test_upload_chunks_honors_a_single_jump_back_requested_by_graph():
 
     with pytest.raises(upload_session.UploadSessionError) as caught:
         upload_session.upload_chunks(
-            upload_url="https://upload.contoso.invalid/s",
+            upload_url="https://tenant.sharepoint.com/s",
             payload=payload,
             start_offset=0,
             chunk_size=320 * 1024,
@@ -306,7 +307,7 @@ def test_upload_chunks_resumes_forward_after_a_single_replayed_fragment():
 
     with pytest.raises(upload_session.UploadSessionError) as caught:
         upload_session.upload_chunks(
-            upload_url="https://upload.contoso.invalid/s",
+            upload_url="https://tenant.sharepoint.com/s",
             payload=payload,
             start_offset=0,
             chunk_size=320 * 1024,
@@ -332,13 +333,14 @@ def test_upload_chunks_retries_a_transport_failure_with_bounded_backoff():
         return upload_session.ChunkOutcome(status=201, item=None)
 
     result = upload_session.upload_chunks(
-        upload_url="https://upload.contoso.invalid/s",
+        upload_url="https://tenant.sharepoint.com/s",
         payload=payload,
         start_offset=0,
         chunk_size=320 * 1024,
         content_type="text/plain",
         put=put,
         sleep=delays.append,
+        status_get=lambda _: upload_session.ChunkOutcome(200, ["0-"]),
     )
 
     assert result["status"] == "uploaded"
@@ -352,13 +354,14 @@ def test_upload_chunks_gives_up_after_the_attempt_bound_and_names_the_range():
 
     with pytest.raises(upload_session.UploadSessionError) as caught:
         upload_session.upload_chunks(
-            upload_url="https://upload.contoso.invalid/s",
+            upload_url="https://tenant.sharepoint.com/s",
             payload=b"e" * 8,
             start_offset=0,
             chunk_size=320 * 1024,
             content_type="text/plain",
             put=put,
             sleep=lambda _seconds: None,
+            status_get=lambda _: upload_session.ChunkOutcome(200, ["0-"]),
         )
 
     assert caught.value.status == upload_session.UPLOAD_SESSION_FAILED
@@ -376,7 +379,7 @@ def test_upload_chunks_never_replays_a_permanent_http_failure():
 
     with pytest.raises(upload_session.UploadSessionError) as caught:
         upload_session.upload_chunks(
-            upload_url="https://upload.contoso.invalid/s",
+            upload_url="https://tenant.sharepoint.com/s",
             payload=b"f" * 8,
             start_offset=0,
             chunk_size=320 * 1024,
@@ -396,7 +399,7 @@ def test_upload_chunks_reports_an_incomplete_transfer_instead_of_claiming_succes
 
     with pytest.raises(upload_session.UploadSessionError) as caught:
         upload_session.upload_chunks(
-            upload_url="https://upload.contoso.invalid/s",
+            upload_url="https://tenant.sharepoint.com/s",
             payload=b"g" * 8,
             start_offset=0,
             chunk_size=320 * 1024,
@@ -492,115 +495,58 @@ def test_upload_file_session_validates_before_it_creates_a_session():
 # ---------------------------------------------------------------- production seam
 
 
-def test_production_chunk_seam_sends_only_range_and_content_type_headers(monkeypatch):
-    captured: dict = {}
-
-    class Response:
-        status_code = 202
-
-        @staticmethod
-        def json():
-            return {"nextExpectedRanges": ["10-"]}
-
-    class Client:
-        def __enter__(self):
-            return self
-
-        def __exit__(self, *exc):
-            return False
-
-        def put(self, url, content=None, headers=None):
-            captured["url"] = url
-            captured["content"] = content
-            captured["headers"] = headers
-            return Response()
-
+def _install_http_transport(monkeypatch, handler):
     import httpx
 
-    monkeypatch.setattr(httpx, "Client", lambda **kwargs: Client())
+    real_client = httpx.Client
+    monkeypatch.setattr(httpx, "Client", lambda **kw: real_client(transport=httpx.MockTransport(handler), **kw))
 
-    outcome = upload_session.put_chunk_default(
-        "https://upload.contoso.invalid/s", 0, 9, 40, b"z" * 10, "text/plain"
-    )
 
+def test_production_chunk_seam_sends_range_without_credentials(monkeypatch):
+    import httpx
+
+    def reply(request):
+        assert request.method == "PUT"
+        assert request.url == httpx.URL(SESSION_URL_SENTINEL)
+        assert request.headers["Content-Type"] == "text/plain"
+        assert request.headers["Content-Range"] == "bytes 0-9/40"
+        assert request.headers["Accept-Encoding"] == "identity"
+        assert "Authorization" not in request.headers
+        assert request.content == b"z" * 10
+        return httpx.Response(202, json={"nextExpectedRanges": ["10-"]})
+
+    _install_http_transport(monkeypatch, reply)
+    outcome = upload_session.put_chunk_default(SESSION_URL_SENTINEL, 0, 9, 40, b"z" * 10, "text/plain")
     assert outcome.status == 202
     assert outcome.next_expected_ranges == ["10-"]
-    assert captured["headers"] == {
-        "Content-Type": "text/plain",
-        "Content-Range": "bytes 0-9/40",
-    }
-    assert "Authorization" not in captured["headers"]
-    assert captured["content"] == b"z" * 10
 
 
 def test_validate_upload_url_accepts_a_query_bearing_graph_session_url():
-    assert (
-        upload_session.validate_upload_url(SESSION_URL_SENTINEL) == SESSION_URL_SENTINEL
-    )
+    assert upload_session.validate_upload_url(SESSION_URL_SENTINEL) == SESSION_URL_SENTINEL
 
 
 def test_production_chunk_seam_reports_a_committed_item(monkeypatch):
-    class Response:
-        status_code = 201
-
-        @staticmethod
-        def json():
-            return {"id": "item-9", "webUrl": "https://contoso.invalid/x", "size": 40}
-
-    class Client:
-        def __enter__(self):
-            return self
-
-        def __exit__(self, *exc):
-            return False
-
-        def put(self, url, content=None, headers=None):
-            return Response()
-
     import httpx
 
-    monkeypatch.setattr(httpx, "Client", lambda **kwargs: Client())
-
-    outcome = upload_session.put_chunk_default(
-        "https://upload.contoso.invalid/s", 0, 39, 40, b"z" * 40, "text/plain"
-    )
-
+    _install_http_transport(monkeypatch, lambda _: httpx.Response(
+        201, json={"id": "item-9", "webUrl": "https://contoso.invalid/x", "size": 40},
+    ))
+    outcome = upload_session.put_chunk_default(SESSION_URL_SENTINEL, 0, 39, 40, b"z" * 40, "text/plain")
     assert outcome.status == 201
     assert outcome.item.id == "item-9"
     assert outcome.item.web_url == "https://contoso.invalid/x"
 
 
 def test_production_chunk_seam_tolerates_a_non_json_response(monkeypatch):
-    class Response:
-        status_code = 202
-
-        @staticmethod
-        def json():
-            raise ValueError("not json")
-
-    class Client:
-        def __enter__(self):
-            return self
-
-        def __exit__(self, *exc):
-            return False
-
-        def put(self, url, content=None, headers=None):
-            return Response()
-
     import httpx
 
-    monkeypatch.setattr(httpx, "Client", lambda **kwargs: Client())
-
-    outcome = upload_session.put_chunk_default(
-        "https://upload.contoso.invalid/s", 0, 0, 1, b"z", "text/plain"
-    )
-
+    _install_http_transport(monkeypatch, lambda _: httpx.Response(202, content=b"not json"))
+    outcome = upload_session.put_chunk_default(SESSION_URL_SENTINEL, 0, 0, 1, b"z", "text/plain")
     assert outcome.status == 202
     assert outcome.next_expected_ranges == []
 
 
-def _session_call(put, *, cancel):
+def _session_call(put, *, cancel, status_get=None):
     """Drive `upload_file_session` against a recording fragment seam and a cancel seam."""
     payload = b"x" * (320 * 1024)
     client = _session_client(_session_response(SESSION_URL_SENTINEL))
@@ -614,25 +560,35 @@ def _session_call(put, *, cancel):
         put=put,
         sleep=lambda _seconds: None,
         cancel=cancel,
+        status_get=status_get,
     )
 
 
-def test_a_failed_transfer_cancels_its_session_and_still_reports_the_failure():
-    from microsoft365.upload_session import ChunkOutcome
-
+def test_a_416_reconciles_the_missing_range_before_replaying():
+    calls: list[str] = []
     cancelled: list[str] = []
 
-    def put(upload_url, start, end, total, chunk, content_type):
-        # A contract failure: no replay, the transfer is over.
-        return ChunkOutcome(status=416)
+    def put(*_args):
+        calls.append("PUT")
+        return upload_session.ChunkOutcome(416 if len(calls) == 1 else 201)
 
+    def status_get(url):
+        assert url == SESSION_URL_SENTINEL
+        calls.append("GET")
+        return upload_session.ChunkOutcome(200, ["0-"])
+
+    result = _session_call(put, cancel=cancelled.append, status_get=status_get)
+    assert result["status"] == "uploaded"
+    assert calls == ["PUT", "GET", "PUT"]
+    assert cancelled == []
+
+
+def test_invalid_resume_range_cancels_the_session_with_a_sanitized_error():
+    cancelled = []
     with pytest.raises(GraphError) as caught:
-        _session_call(put, cancel=cancelled.append)
-
+        _session_call(lambda *a: upload_session.ChunkOutcome(202, ["²-"]), cancel=cancelled.append)
     assert cancelled == [SESSION_URL_SENTINEL]
-    assert caught.value.status == "upload_session_failed"
-    # The bearer-equivalent URL never reaches the rendered failure.
-    assert SESSION_URL_SENTINEL not in str(caught.value)
+    assert caught.value.status == "upload_session_incomplete"
     assert SESSION_URL_SENTINEL not in str(caught.value.to_result())
 
 
@@ -654,7 +610,7 @@ def test_a_failing_cancel_never_replaces_the_transfer_error():
     from microsoft365.upload_session import ChunkOutcome
 
     def put(upload_url, start, end, total, chunk, content_type):
-        return ChunkOutcome(status=500)
+        return ChunkOutcome(status=403)
 
     def cancel(_url):
         raise RuntimeError("cleanup blew up")
@@ -671,8 +627,8 @@ def test_the_default_cancel_seam_swallows_a_failing_delete():
         calls.append(url)
         raise OSError("no route")
 
-    upload_session.cancel_upload_session("https://upload.contoso.invalid/s", delete=delete)
-    assert calls == ["https://upload.contoso.invalid/s"]
+    upload_session.cancel_upload_session("https://tenant.sharepoint.com/s", delete=delete)
+    assert calls == ["https://tenant.sharepoint.com/s"]
 
 
 def test_sleep_default_is_bounded_and_delegates_to_time():

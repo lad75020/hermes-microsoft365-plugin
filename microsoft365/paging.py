@@ -150,7 +150,10 @@ def validate_next_link(url: Any, *, expected_paths: Sequence[str]) -> str:
     if url != url.strip():
         # Refused rather than trimmed: validation must never hand back a rewritten link.
         raise NextLinkRejected("not_a_url", "a next link must not be padded with whitespace")
-    parts = urlsplit(url)
+    try:
+        parts = urlsplit(url)
+    except ValueError:
+        raise NextLinkRejected("not_a_url", "a next link could not be parsed") from None
     if not parts.scheme or not parts.netloc:
         raise NextLinkRejected("not_a_url", "a next link must be an absolute URL")
     if parts.scheme.lower() != "https":

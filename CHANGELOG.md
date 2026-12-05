@@ -8,6 +8,30 @@ All notable changes to this project are documented here.
 
 - Allow Hermes 0.23.6 (including local builds) and Python 3.14. Hermes 0.24 and Python 3.15 remain outside the declared range.
 
+### Security
+
+- Refresh vulnerable runtime and audit-tool transitive dependencies in `uv.lock`, and update the test-only FastAPI pin to permit patched Starlette releases. Runtime Graph SDK pins remain unchanged.
+- Normalized read results no longer carry `@microsoft.graph.downloadUrl` or other capability URL annotations, so a drive metadata read cannot expose a pre-authenticated download link.
+- Inbound Teams Activities must match the signed `serviceUrl` claim, be on the `msteams` channel and, when the key set publishes endorsements, be signed by a key endorsed for it (`403` otherwise). A malformed `nbf` is a `401`.
+- Pre-authenticated upload and download URLs must pass one destination allowlist (HTTPS, port 443, no userinfo, Microsoft service hosts) and are excluded from HTTPX request logs.
+
+### Fixed
+
+- Correct the CI host-ref secret-scan allowlist pragma and stale upload execution documentation; document the dashboard host-access boundary and the reviewed PyJWT 2.15.0 security floor.
+- The dashboard router loads under Hermes' top-level file loader (it previously failed on a relative import and never mounted).
+- Planner `due_date_time` and `start_date_time` reach the request (create silently dropped them; update always refused them). Create refuses any field the serializer would drop.
+- To Do due dates always carry `timeZone: "UTC"`.
+- Failed writes report `retryable: false`, and ambiguous failures add `outcome_unknown: true`, instead of inviting the model to resend.
+- SDK caller argument binding is checked before invocation, so a provable pre-send call-shape failure no longer claims the write may have taken effect. Failures after invocation remain conservatively ambiguous.
+- The Graph middleware pipeline runs again, with SDK retry and redirects disabled; request URLs no longer contain a double slash.
+- Delegated mode reuses one device-code credential per profile identity and restores its account record across restarts instead of prompting on every call.
+- Delegated preflight requires `tenant_id` and `client_id`; dashboard, preflight and desktop show delegated scopes (not application roles) in delegated mode.
+- Normalized results share one total output budget with explicit `[TRUNCATED]` markers.
+- SharePoint write read-back compares equivalent UUIDs, timestamps and numbers as equal.
+- Teams inbound deduplication is scoped per tenant and conversation; static signing-key iterables survive more than one request; registered-dispatch JSON replies are reported as delivered; a reply whose route was rebound after admission is refused; `mark_delivered` takes the delivery lock.
+- Upload sessions recover from ambiguous fragment failures by reading session status, parse `nextExpectedRanges` strictly, stream fragment responses under a 64 KiB cap, and keep fragments below 60 MiB. Upload read-back is tied to the committed id and version and never confirms on size alone.
+- Download deadlines start before the request and bound each read; a malformed `nextLink` keeps the already fetched page.
+
 ### Added
 
 - Six opt-in SharePoint list, column, and item write actions in `microsoft365_sharepoint`,
@@ -150,8 +174,8 @@ All notable changes to this project are documented here.
   is accepted now; anything else becomes `send_failed`.
 - A host without the JWT verifier reported an authentication refusal for every token, which
   tells Bot Framework to stop retrying. A missing `jwt` is now a `configuration_error` (a
-  retryable 500). The library itself stays host-provided on purpose: the pinned host requires
-  `PyJWT==2.13.0`, which `pip-audit` flags with advisories fixed in 2.14/2.15, and pinning a
+  retryable 500). The library itself stays host-provided on purpose: the older CI host (Hermes 0.21.3) requires
+  `PyJWT==2.13.0`, whose reviewed advisories require at least 2.15.0 to clear, and pinning a
   patched version in the plugin would conflict with that host. See known limitations.
 
 - `validation.check` refused an unsupported authentication mode but not a non-executable

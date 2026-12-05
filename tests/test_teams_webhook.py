@@ -47,10 +47,10 @@ def registry_with_binding(*, session_id="session-1"):
     return registry
 
 
-def routed(*, chat_id=CHAT_ID) -> ReplyRouter:
+def routed(registry, *, chat_id=CHAT_ID) -> ReplyRouter:
     """A router with a route bound for the fixture identity."""
-    router = ReplyRouter()
-    router.bind(identity(), ReplyRoute(chat_id=chat_id))
+    router = ReplyRouter(registry)
+    router.bind(identity(), ReplyRoute(chat_id=chat_id), session_id=registry.session_for(identity()))
     return router
 
 
@@ -388,9 +388,6 @@ def test_a_duplicate_is_acknowledged_and_never_delivered_twice():
 
 
 def test_a_delivered_reply_is_reported_without_echoing_the_message_id():
-    router = ReplyRouter()
-    router.bind(identity(), ReplyRoute(chat_id=CHAT_ID))
-
     class Outcome:
         def to_result(self):
             return {"delivered": True, "body_length": 11, "message_id": "graph-message-1"}
@@ -405,9 +402,12 @@ def test_a_delivered_reply_is_reported_without_echoing_the_message_id():
 
 def test_a_lifecycle_activity_is_accepted_even_though_there_is_nothing_to_answer():
     """No reply is correct here, and it is a 200: the request itself succeeded."""
+    registry = registry_with_binding()
+    router = routed(registry)
     app = application(
+        registry=registry,
         reply=lambda decision: plan_reply_for(
-            decision=decision, router=routed(), render=lambda activity: "hi"
+            decision=decision, router=router, render=lambda activity: "hi"
         )
     )
     code, _, body, _ = call(app, body=payload_bytes(activity_payload(activity_type="typing")))
@@ -424,9 +424,12 @@ def test_a_failed_send_is_a_200_because_a_redelivery_could_not_help():
         sent.append(arguments)
         raise InboundTeamsError("service_error")
 
+    registry = registry_with_binding()
+    router = routed(registry)
     app = application(
+        registry=registry,
         reply=lambda decision: deliver_reply(
-            plan_reply_for(decision=decision, router=routed(), render=lambda activity: "answer"),
+            plan_reply_for(decision=decision, router=router, render=lambda activity: "answer"),
             send=send,
         )
     )

@@ -187,8 +187,6 @@ def service_tool_handler(
         return json.dumps(not_executable_payload(service, operation))
     try:
         return tool_result(invoke_handler(handler, args))
-    except ExecutionError as exc:
-        return json.dumps({"error": exc.category, "message": str(exc)})
     except GraphError as exc:
         return json.dumps(exc.to_result())
 

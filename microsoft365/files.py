@@ -60,8 +60,14 @@ from __future__ import annotations
 
 import base64
 import binascii
+from contextlib import contextmanager
+from contextvars import ContextVar
+import logging
+import re
 import unicodedata
-from typing import Any, Callable
+from typing import Any, Callable, Iterator
+
+import httpx
 from urllib.parse import urlsplit
 
 from kiota_abstractions.base_request_configuration import RequestConfiguration
@@ -72,6 +78,73 @@ from . import execution
 from .errors import MESSAGES, GraphError
 from .results import BinaryResult, binary_result
 from .sdk_contract import build_content_request_information, build_item_request_information
+
+# Exact Microsoft Graph/OneDrive endpoints and strict subdomains of these Microsoft
+# service zones (never the zone itself or a look-alike suffix). The transfer capability
+# is still secret and must use HTTPS on the default port without credentials or redirects.
+_TRANSFER_EXACT_HOSTS = frozenset({
+    "graph.microsoft.com", "graph.microsoft.us", "dod-graph.microsoft.us",
+    "microsoftgraph.chinacloudapi.cn", "onedrive.live.com", "1drv.ms",
+})
+_TRANSFER_HOST_SUFFIXES = (
+    ".sharepoint.com", ".sharepoint-df.com", ".sharepoint.us", ".sharepoint-mil.us",
+    ".sharepoint.de", ".sharepoint.cn", ".svc.ms", ".files.1drv.com", ".up.1drv.com", ".1drv.ms",
+)
+_DNS_LABEL = re.compile(r"[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?")
+
+
+def allowed_transfer_url(url: Any) -> bool:
+    if not isinstance(url, str) or not 1 <= len(url) <= 4096:
+        return False
+    if "\\" in url or "#" in url or any(
+        ch.isspace() or unicodedata.category(ch).startswith("C") for ch in url
+    ):
+        return False
+    try:
+        parts = urlsplit(url)
+        host = parts.hostname or ""
+    except ValueError:
+        return False
+    if (parts.scheme != "https" or not parts.netloc.isascii()
+            or parts.netloc.lower() not in (host, f"{host}:443")):
+        return False
+    if len(host) > 253 or not all(_DNS_LABEL.fullmatch(label) for label in host.split(".")):
+        return False
+    return host in _TRANSFER_EXACT_HOSTS or host.endswith(_TRANSFER_HOST_SUFFIXES)
+
+
+# HTTPX logs the full URL at INFO; HTTPCore traces response headers at DEBUG. Keep
+# normal Graph logging unchanged by suppressing only this context's capability traffic.
+_SECRET_TRANSFER = ContextVar("m365_secret_transfer", default=False)
+
+
+def _without_capability_logs(_record: logging.LogRecord) -> bool:
+    return not _SECRET_TRANSFER.get()
+
+
+for _logger_name in ("httpx", "httpcore.connection", "httpcore.http11", "httpcore.http2",
+                     "httpcore.proxy", "httpcore.socks"):
+    logging.getLogger(_logger_name).addFilter(_without_capability_logs)
+
+
+@contextmanager
+def preauthenticated_response(
+    client: httpx.Client, method: str, url: str, *, headers: dict | None = None,
+    content: bytes | None = None, extensions: dict | None = None,
+) -> Iterator[httpx.Response]:
+    """Stream a capability without inheriting auth, cookies, headers or redirects."""
+    token = _SECRET_TRANSFER.set(True)
+    try:
+        request = httpx.Request(method, url, headers={"Accept-Encoding": "identity", **(headers or {})},
+                                content=content, extensions=extensions)
+        response = client.send(request, auth=None, follow_redirects=False, stream=True)
+        try:
+            yield response
+        finally:
+            response.close()
+    finally:
+        _SECRET_TRANSFER.reset(token)
+
 
 #: The product's simple-transfer contract: 10 MiB, in both directions. A caller may only
 #: *lower* it; asking for more fails closed instead of silently widening the contract.
@@ -644,11 +717,28 @@ def upload_file(
         )
     )
 
-    execute(
+    item = execute(
         _content_builder(client, drive, address),
         method="PUT",
         configuration=_content_configuration(media_type),
         body=payload,
         adapter=adapter,
     )
-    return {"status": "uploaded", "size_bytes": len(payload), "content_type": media_type}
+    return {
+        "status": "uploaded", "size_bytes": len(payload), "content_type": media_type,
+        **upload_commit_fields(item),
+    }
+
+
+def upload_commit_fields(item: Any) -> dict[str, str]:
+    """Retain only the opaque identity and version fields of a committed DriveItem."""
+    from msgraph.generated.models.drive_item import DriveItem
+
+    if not isinstance(item, DriveItem):
+        return {}
+    fields: dict[str, str] = {}
+    for key, name in (("item_id", "id"), ("e_tag", "e_tag"), ("c_tag", "c_tag")):
+        value = getattr(item, name, None)
+        if isinstance(value, str) and value.strip() and "://" not in value:
+            fields[key] = value
+    return fields

@@ -482,6 +482,7 @@ def test_pagination_reports_an_empty_collection_as_complete():
         ("https://graph.microsoft.com/beta/users/user/messages?%24skiptoken=x", "version_path"),
         ("https://graph.microsoft.com/v1.0/users/other/messages?%24skiptoken=x", "expected_path"),
         ("https://graph.microsoft.com/v1.0/users/user/messages", "query_missing"),
+        ("https://[malformed/v1.0/users/user/messages?secret-link", "not_a_url"),
     ],
 )
 def test_pagination_never_follows_a_rejected_next_link(foreign, reason):
@@ -493,6 +494,7 @@ def test_pagination_never_follows_a_rejected_next_link(foreign, reason):
     continuation = result.continuation
     assert continuation.stop_reason == "rejected_next_link"
     assert continuation.rejection_reason == reason
+    assert [item.id for item in result.items] == ["m1"]
     assert continuation.truncated is True
     assert continuation.next_link_present is True
     assert continuation.next_link is None

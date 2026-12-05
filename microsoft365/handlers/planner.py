@@ -3,12 +3,11 @@ from __future__ import annotations
 
 from typing import Mapping
 
-from msgraph.generated.models.date_time_time_zone import DateTimeTimeZone
 from msgraph.generated.models.planner_task import PlannerTask
 
 from ..execution import execute_request, request_information_sender
 from ..paging import paginate
-from ..sdk_contract import _partial_model
+from ..validation import parse_task_timestamp
 from . import HandlerContext, collection_payload, handler, identifier, item_budget, open_graph_client, refuse, success_payload, typed_configuration, require_changed_fields
 
 LIST_PLANS = "planner.list_plans"
@@ -18,16 +17,13 @@ READ = "planner.read"
 CREATE = "planner.create_tasks"
 UPDATE = "planner.update_tasks"
 
-_CREATE_FIELDS = {
-    "plan_id": "identifier", "bucket_id": "identifier", "title": "text",
-    "due_date_time": "timestamp", "start_date_time": "timestamp",
-    "percent_complete": "integer", "priority": "integer",
-}
 _UPDATE_WIRE = {
     "title": ("title",), "bucket_id": ("bucketId",),
     "due_date_time": ("dueDateTime",), "start_date_time": ("startDateTime",),
     "percent_complete": ("percentComplete",), "priority": ("priority",),
 }
+_CREATE_WIRE = {"plan_id": ("planId",), **_UPDATE_WIRE}
+_DATE_FIELDS = {"due_date_time", "start_date_time"}
 
 
 def _planner_create_model(fields: Mapping) -> PlannerTask:
@@ -37,15 +33,11 @@ def _planner_create_model(fields: Mapping) -> PlannerTask:
     required = ("plan_id", "bucket_id", "title")
     if any(name not in fields or not isinstance(fields[name], str) or not fields[name].strip() for name in required):
         raise ValueError("planner.create_tasks requires non-blank plan_id, bucket_id and title")
-    unknown = set(fields) - set(_CREATE_FIELDS)
-    if unknown:
-        raise ValueError(f"unknown field for planner.create_tasks: {sorted(unknown)[0]}")
+    if set(fields) - set(_CREATE_WIRE):
+        raise ValueError("unknown field for planner.create_tasks")
     normalized = dict(fields)
-    for name in ("due_date_time", "start_date_time"):
-        if isinstance(normalized.get(name), str):
-            normalized[name] = DateTimeTimeZone(date_time=normalized[name])
-        if name in normalized and not isinstance(normalized[name], DateTimeTimeZone):
-            raise ValueError(f"{name} must be a DateTimeTimeZone")
+    for name in _DATE_FIELDS.intersection(normalized):
+        normalized[name] = parse_task_timestamp(name, normalized[name])
     for name in ("percent_complete", "priority"):
         if name in normalized and type(normalized[name]) is not int:
             raise ValueError(f"{name} must be an integer")
@@ -55,17 +47,14 @@ def _planner_create_model(fields: Mapping) -> PlannerTask:
 def _planner_update_model(fields: Mapping) -> PlannerTask:
     if not isinstance(fields, Mapping) or not fields:
         raise ValueError("planner.update_tasks requires a non-empty fields mapping")
-    unknown = set(fields) - set(_UPDATE_WIRE)
-    if unknown:
-        raise ValueError(f"unknown field for planner.update_tasks: {sorted(unknown)[0]}")
+    if set(fields) - set(_UPDATE_WIRE):
+        raise ValueError("unknown field for planner.update_tasks")
     normalized = dict(fields)
     for name, value in list(normalized.items()):
         if value is None:
             raise ValueError(f"{name} must not be None")
-        if name in {"due_date_time", "start_date_time"} and isinstance(value, str):
-            normalized[name] = DateTimeTimeZone(date_time=value)
-        if name in {"due_date_time", "start_date_time"} and not isinstance(normalized[name], DateTimeTimeZone):
-            raise ValueError(f"{name} must be a DateTimeTimeZone")
+        if name in _DATE_FIELDS:
+            normalized[name] = parse_task_timestamp(name, value)
         if name in {"percent_complete", "priority"} and type(value) is not int:
             raise ValueError(f"{name} must be an integer")
         if name in {"title", "bucket_id"} and (not isinstance(value, str) or not value.strip()):
@@ -116,10 +105,17 @@ def read(arguments: Mapping, context: HandlerContext) -> dict:
 
 @handler("planner", "create_tasks")
 def create_tasks(arguments: Mapping, context: HandlerContext) -> dict:
-    model = _planner_create_model(arguments)
+    try:
+        model = _planner_create_model(arguments)
+    except ValueError as exc:
+        refuse("validation_error", str(exc))
     client, adapter = open_graph_client(context)
     builder = client.planner.tasks
-    request_information_sender(builder, method="POST", body=model)
+    request_information = request_information_sender(builder, method="POST", body=model)
+    require_changed_fields(
+        request_information, operation=CREATE,
+        supplied={name: keys for name, keys in _CREATE_WIRE.items() if name in arguments},
+    )
     return success_payload(CREATE, execute_request(builder, method="POST", body=model, adapter=adapter))
 
 
@@ -130,7 +126,10 @@ def update_tasks(arguments: Mapping, context: HandlerContext) -> dict:
     if not isinstance(etag, str) or not etag.strip():
         refuse("validation_error", f"{UPDATE}: etag is required")
     fields = arguments.get("fields")
-    model = _planner_update_model(fields)
+    try:
+        model = _planner_update_model(fields)
+    except ValueError as exc:
+        refuse("validation_error", str(exc))
     client, adapter = open_graph_client(context)
     builder = client.planner.tasks.by_planner_task_id(task_id)
     from . import headers_configuration

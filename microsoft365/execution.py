@@ -116,16 +116,18 @@ def _normalized_method(method) -> str:
     return normalized
 
 
-def _takes_body(callable_object) -> bool:
-    """True when the generated callable leads with its request-body parameter."""
-    parameters = list(inspect.signature(callable_object).parameters)
-    return bool(parameters) and parameters[0] == "body"
+def _call_arguments(
+    signature: inspect.Signature, *, body: object, configuration: object
+) -> tuple[object, ...]:
+    """Pass the body only when the generated callable expects it first."""
+    if next(iter(signature.parameters), None) == "body":
+        return (body, configuration)
+    return (configuration,)
 
 
 def _call(callable_object, *, body, configuration):
-    if _takes_body(callable_object):
-        return callable_object(body, configuration)
-    return callable_object(configuration)
+    arguments = _call_arguments(inspect.signature(callable_object), body=body, configuration=configuration)
+    return callable_object(*arguments)
 
 
 def _sanitized(category: str, exc: BaseException) -> ExecutionError:
@@ -137,6 +139,7 @@ def _sanitized(category: str, exc: BaseException) -> ExecutionError:
         retry_after_seconds=exc.retry_after_seconds,
         correlation_id=exc.correlation_id,
         status_code=exc.status_code,
+        outcome_unknown=exc.outcome_unknown,
     )
 
 
@@ -152,8 +155,8 @@ def _run_in_worker_thread(awaitable, *, category: str):
 
     The worker's contextvars are copied from the caller's, so the profile and the
     approval/sudo callbacks of the calling thread still resolve on the worker's
-    thread. The worker owns its own loop and closes it, so no loop, client or
-    credential is shared between calls -- the guarantee the seam documents.
+    thread. The worker owns its own loop and closes it. Graph clients are per dispatch;
+    delegated credential reuse is managed separately by the client factory.
 
     A failure inside the worker is converted by the same taxonomy as a failure on the
     direct path: the caller sees a sanitized :class:`ExecutionError`, and the raw text
@@ -202,6 +205,8 @@ def _run_in_worker_thread(awaitable, *, category: str):
                     worker_loop[0].call_soon_threadsafe(task.cancel)
             except RuntimeError:
                 pass
+        # No HTTP status is available: the retry policy will mark a write outcome
+        # unknown, regardless of whether local cancellation succeeds.
         raise ExecutionError(
             "transport_error", MESSAGES["transport_error"]
         ) from exc
@@ -218,8 +223,7 @@ def run_async(awaitable, *, category: str = "service_error"):
     """Run ``awaitable`` to completion on a private event loop.
 
     This is the only place the plugin crosses from a synchronous tool handler into the
-    SDK's coroutines. The event loop is created and torn down per call, so no loop,
-    client or credential is shared between calls.
+    SDK's coroutines. The event loop is created and torn down per call.
 
     A failure that carries a real upstream signal (an HTTP status, a structured Graph error code,
     an Azure/Kiota/transport family) is classified by :mod:`microsoft365.errors`; a purely
@@ -319,10 +323,20 @@ def execute_request(
         raise ExecutionError(
             "configuration_error", f"builder does not expose {_CALLER_NAMES[normalized]}()"
         )
+    # Bind without invoking the SDK. Only this local check proves that a bad call
+    # shape could not have sent a request. A non-awaitable result alone is not proof:
+    # a synchronous wrapper could already have sent the request before returning.
+    try:
+        signature = inspect.signature(caller)
+        arguments = _call_arguments(signature, body=body, configuration=configuration)
+        signature.bind(*arguments)
+    except (TypeError, ValueError) as exc:
+        raise ExecutionError("configuration_error", MESSAGES["configuration_error"]) from exc
+
     def attempt():
         # A fresh generated coroutine is required for every replay; coroutine objects are
         # single-use, while the builder remains the SDK-owned transport seam.
-        awaitable = _call(caller, body=body, configuration=configuration)
+        awaitable = caller(*arguments)
         return run_async(awaitable, category="transport_error")
 
     retry_options = {"method": normalized, "max_attempts": max_attempts, "cancelled": cancelled}

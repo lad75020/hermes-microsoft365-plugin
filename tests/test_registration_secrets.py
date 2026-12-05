@@ -108,7 +108,12 @@ def test_client_creation_resolves_secret_only_at_execution(monkeypatch):
     assert result == "client"
     assert calls == ["MICROSOFT365_CLIENT_SECRET"]
     assert credentials == [{"tenant_id": "tenant", "client_id": "client", "client_secret": "sentinel"}]
-    assert clients == [{"credentials": "credential", "scopes": ["https://graph.microsoft.com/.default"]}]
+    from msgraph.graph_request_adapter import GraphRequestAdapter
+
+    assert len(clients) == 1
+    assert clients[0]["credentials"] == "credential"
+    assert clients[0]["scopes"] == ["https://graph.microsoft.com/.default"]
+    assert isinstance(clients[0]["request_adapter"], GraphRequestAdapter)
 
 
 def test_unsupported_only_selection_is_retained_but_not_registered():

@@ -220,6 +220,39 @@ def test_mutation_failure_is_never_replayed_or_read_back(setup, status, error, a
     assert not transport.expected
 
 
+@pytest.mark.parametrize(("written", "readback", "verdict"), [
+    ("A1234567-B123-C123-D123-E123456789AB", "a1234567-b123-c123-d123-e123456789ab", "confirmed"),
+    ("A1234567-B123-C123-D123-E123456789AB", "a1234567-b123-c123-d123-e123456789ac", "mismatched"),
+    ("2026-12-05T00:00:00Z", "2026-12-05T05:30:00.000000+05:30", "confirmed"),
+    ("2026-12-05T00:00:00Z", "2026-12-05T05:30:01+05:30", "mismatched"),
+    ("2026-12-05T00:00:00", "2026-12-05T00:00:00Z", "mismatched"),
+    (5, 5.0, "confirmed"),
+    ("5", 5.0, "confirmed"),
+    ("-1.25", -1.25, "confirmed"),
+    ("5", "5.0", "mismatched"),
+    ("05", 5.0, "mismatched"),
+    ("5e0", 5.0, "mismatched"),
+    ("9007199254740993", 9007199254740992.0, "mismatched"),
+    ("5", 5.25, "mismatched"),
+    ("1", True, "mismatched"),
+    (["5", "A1234567-B123-C123-D123-E123456789AB"],
+     [5.0, "a1234567-b123-c123-d123-e123456789ab"], "confirmed"),
+])
+def test_item_readback_checks_equivalent_typed_values(setup, written, readback, verdict):
+    fields = {"Value": written}
+    response = model(ListItem, id="42", fields={"Value": readback})
+    transport = WriteTransport([
+        ("PATCH", f"{ITEM}/fields", fields, {}, ETAG, FieldValueSet()),
+        ("GET", ITEM, None, {"$expand": ["fields($select=Value)"]}, None, response),
+    ])
+    context, _ = setup("application", {"update_item": True}, transport)
+    result = call(context, "update_item", {**UPDATE_ITEM_ARGS, "fields": fields})
+    assert result.get("status") == "succeeded", result
+    assert result["reconciliation"]["status"] == verdict, result
+    assert result["reconciliation"]["compared"] == ["id", "fields.Value"]
+    assert not transport.expected
+
+
 @pytest.mark.parametrize(("response", "verdict"), [
     (model(ListItem, id="42", fields={**FIELDS, "Active": 0}), "mismatched"),
     (model(ListItem, id="42", fields={**FIELDS, "Rate": 2.5}), "mismatched"),

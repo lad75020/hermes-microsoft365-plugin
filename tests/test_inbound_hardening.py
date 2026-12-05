@@ -62,7 +62,7 @@ def test_a_handoff_that_reenters_the_registry_is_refused_not_deadlocked():
     """The lock is held across the callback, so re-entry used to hang the request thread."""
 
     def handoff(decision):
-        registry.mark_delivered("another-activity")
+        registry.mark_delivered("another-activity", identity=decision.identity)
 
     registry = bound_registry()
 

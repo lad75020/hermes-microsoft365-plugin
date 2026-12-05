@@ -30,9 +30,10 @@ Action-specific rules this module owns (what the shared argument contract cannot
   ``microsoft365/upload_session.py``, which is also what carries the explicit
   ``conflict_behavior`` (``replace``/``rename``/``fail``) a simple ``PUT /content`` cannot honor.
 
-The four reads above are executable; the two uploads are implemented, contract-pinned and
-exercised offline through the seam, and deliberately **not executable** until the generic
-host approval fix (CORE-1/CORE-2) lands (R5).
+The six reads and two uploads are executable in supported authentication modes and
+contract-pinned by offline tests. Upload dispatch requires host approval; binding that
+approval to the final arguments remains a host responsibility. Live tenant behavior is
+not verified.
 """
 from __future__ import annotations
 
@@ -271,30 +272,17 @@ def _drive_upload(arguments: Mapping, context: HandlerContext, *, key: str) -> d
         return payload
 
     path = arguments.get("item_path")
-    committed_id = result.get("item_id") if isinstance(result, Mapping) else None
-    committed_id = committed_id if isinstance(committed_id, str) and committed_id else None
-    committed_etag = result.get("e_tag") if isinstance(result, Mapping) else None
-    declared = result.get("size_bytes") if isinstance(result, Mapping) else None
-
-    # Read the item back at the identity the write reported. A session upload reports the
-    # committed item, and that is the only address that makes a `rename` confirmable: after a
-    # rename the *requested* path holds the pre-existing file, so reading there would confirm
-    # the wrong item (or report a false incident). The simple PUT reports no id, so it is read
-    # at the path it wrote -- and the name is not compared there, because a path-addressed read
-    # returns the name the path already selects.
+    declared = result.get("size_bytes")
+    # Only the exact id from the write receipt can identify a renamed item. Even for a
+    # replace, the requested path and byte count alone do not identify the written version.
     verdict = reconcile_drive_item(
         client,
         drive_id=drive_id,
-        drive_item_id=committed_id or arguments.get("item_id"),
-        path=None if committed_id else path,
-        expected_size=declared if isinstance(declared, int) else None,
-        expected_name=(
-            _declared_file_name(path)
-            if committed_id and behavior != "rename"
-            else None
-        ),
-        expected_id=committed_id,
-        expected_etag=committed_etag if isinstance(committed_etag, str) else None,
+        expected_size=declared if type(declared) is int else None,
+        expected_name=_declared_file_name(path) if behavior != "rename" else None,
+        expected_id=result.get("item_id"),
+        expected_etag={name: result.get(name) for name in ("e_tag", "c_tag")},
+        require_commit_version=True,
     )
     payload["reconciliation"] = verdict.to_result()
     return payload
@@ -314,11 +302,11 @@ def _declared_file_name(path) -> str | None:
 
 @handler("sharepoint", "upload_files")
 def sharepoint_upload_files(arguments: Mapping, context: HandlerContext) -> dict:
-    """Upload base64 content as the exact bytes of one SharePoint file (withheld)."""
+    """Upload base64 content as the exact bytes of one SharePoint file."""
     return _drive_upload(arguments, context, key=SHAREPOINT_UPLOAD)
 
 
 @handler("onedrive", "upload_files")
 def onedrive_upload_files(arguments: Mapping, context: HandlerContext) -> dict:
-    """Upload base64 content as the exact bytes of one OneDrive file (withheld)."""
+    """Upload base64 content as the exact bytes of one OneDrive file."""
     return _drive_upload(arguments, context, key=ONEDRIVE_UPLOAD)

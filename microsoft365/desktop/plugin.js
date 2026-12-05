@@ -25,6 +25,7 @@ function isCapabilitiesResponse(value) {
     && (value.authentication_mode === "application" || value.authentication_mode === "delegated")
     && Array.isArray(value.operations)
     && value.operations.every((item) => isRecord(item)
+      && item.permission_kind === (value.authentication_mode === "delegated" ? "delegated_scope" : "application_role")
       && typeof item.service === "string"
       && typeof item.operation === "string"
       && Array.isArray(item.permissions)
@@ -196,6 +197,7 @@ function sanitizeCapabilityRow(row, mode) {
     service: safeText(row.service),
     operation: safeText(row.operation),
     permissions: row.permissions.map((permission) => safeText(permission, "")).filter(Boolean),
+    permissionLabel: row.permission_kind === "delegated_scope" ? "Escopos delegados" : "Funções de aplicativo",
     mode: mode === "delegated" ? "delegated" : "application",
     write: row.write === true,
     authStatus: safeText(status.auth_status),
@@ -217,7 +219,7 @@ function capabilityChecklist(row) {
   return [
     `Serviço: ${row.service}`,
     `Operação: ${row.operation}`,
-    `Permissões: ${permissions}`,
+    `${row.permissionLabel}: ${permissions}`,
     `Modo de autenticação: ${row.mode}`,
     `Escrita: ${row.write ? "sim (retida; não habilitada)" : "não"}`,
     `Executável: ${row.executable ? "sim" : "não"}`,
@@ -238,7 +240,7 @@ function CapabilityHelper({ item, mode }) {
         jsx("p", { style: textStyle("13px"), children: `Executável: ${row.executable ? "sim" : "não"}` }),
         jsx("p", { style: textStyle("13px"), children: capabilityStatusText(row) }),
         jsx("p", { style: textStyle("12px", "var(--ui-text-secondary)"), children: `Status de autenticação: ${row.authStatus} · implementação: ${row.implementationStatus}` }),
-        jsx("p", { style: textStyle("13px"), children: `Permissões exatas: ${row.permissions.length ? row.permissions.join(", ") : "nenhuma"}` }),
+        jsx("p", { style: textStyle("13px"), children: `${row.permissionLabel}: ${row.permissions.length ? row.permissions.join(", ") : "nenhuma"}` }),
         jsx("label", { style: { display: "block", ...textStyle("12px", "var(--ui-text-secondary)") }, children: [
           "Checklist copiável",
           jsx("textarea", { readOnly: true, rows: 9, value: capabilityChecklist(row), "aria-label": `Checklist de permissões para ${row.service} ${row.operation}`, style: { display: "block", width: "100%", marginTop: "6px", resize: "vertical", fontFamily: "inherit" } }),

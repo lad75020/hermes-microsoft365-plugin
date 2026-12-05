@@ -59,6 +59,25 @@ def test_capabilities_contains_every_registry_operation(client):
     assert len(rows) == sum(map(len, OPERATIONS.values())) == 44
 
 
+@pytest.mark.parametrize(("mode", "kind", "permission"), [
+    ("application", "application_role", "Chat.Read.All"),
+    ("delegated", "delegated_scope", "Chat.Read"),
+])
+def test_capabilities_reports_permissions_for_configured_mode(client, monkeypatch, mode, kind, permission):
+    monkeypatch.setattr(plugin_api, "load_config", lambda: {"plugins": {"entries": {"microsoft365": {"settings": {
+        "authentication_mode": mode,
+    }}}}})
+    response = client.get("/capabilities")
+    assert response.status_code == 200
+    body = response.json()
+    assert body["authentication_mode"] == mode
+    row = next(item for item in body["operations"] if item["key"] == "teams.read_chat_messages")
+    assert row["permissions"] == [permission]
+    assert row["permission_kind"] == kind
+    send = next(item for item in body["operations"] if item["key"] == "teams.send_chat_message")
+    assert send["permissions"] == ([] if mode == "application" else ["ChatMessage.Send"])
+
+
 def test_preflight_is_local_and_sanitized(monkeypatch):
     sentinel = "token-sentinel"
     monkeypatch.setattr(plugin_api, "load_config", lambda: {"plugins": {"entries": {"microsoft365": {"settings": {

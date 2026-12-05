@@ -91,7 +91,7 @@ SITE = "site"
 ITEM = "item"
 ITEM_ADDRESS = "root:/a/b.txt:"
 ITEM_ENCODED_PATH = "/drives/drive/items/root%3A%2Fa%2Fb.txt%3A"
-SESSION_URL = "https://upload.contoso.invalid/session"
+SESSION_URL = "https://tenant.sharepoint.com/session"
 MIME = "application/pdf"
 
 
@@ -625,7 +625,8 @@ def test_the_deprecated_overwrite_alias_still_selects_the_same_behavior():
 
     assert session_result["result"]["conflict_behavior"] == "fail"
     assert session_result["result"]["transfer"] == "session"
-    assert [request.http_method.value for request in session_adapter.requests] == ["POST", "GET"]
+    assert session_result["reconciliation"]["status"] == "unverified"
+    assert [request.http_method.value for request in session_adapter.requests] == ["POST"]
 
 
 def test_stating_both_conflict_forms_is_refused_rather_than_one_silently_winning():
@@ -654,8 +655,8 @@ def test_an_upload_is_confirmed_against_the_item_read_back_after_the_write():
     payload = b"hello wp7"
     adapter = HandlerGraphAdapter(
         {
-            ("PUT", f"{ITEM_ENCODED_PATH}/content"): DriveItem(id=ITEM, name="b.txt", size=len(payload)),
-            ("GET", ITEM_ENCODED_PATH): drive_item(size=len(payload), name="b.txt"),
+            ("PUT", f"{ITEM_ENCODED_PATH}/content"): DriveItem(id=ITEM, name="b.txt", size=len(payload), e_tag="committed"),
+            ("GET", f"/drives/{DRIVE}/items/{ITEM}"): DriveItem(id=ITEM, size=len(payload), name="b.txt", e_tag="committed"),
         }
     )
 
@@ -678,8 +679,8 @@ def test_an_upload_whose_item_came_back_with_the_wrong_size_is_reported_as_misma
     payload = b"x" * 1024
     adapter = HandlerGraphAdapter(
         {
-            ("PUT", f"{ITEM_ENCODED_PATH}/content"): DriveItem(id=ITEM, name="b.txt", size=len(payload)),
-            ("GET", ITEM_ENCODED_PATH): drive_item(size=len(payload) - 1, name="b.txt"),
+            ("PUT", f"{ITEM_ENCODED_PATH}/content"): DriveItem(id=ITEM, name="b.txt", size=len(payload), e_tag="committed"),
+            ("GET", f"/drives/{DRIVE}/items/{ITEM}"): DriveItem(id=ITEM, size=len(payload) - 1, name="b.txt", e_tag="committed"),
         }
     )
 
@@ -701,7 +702,7 @@ def test_an_upload_that_cannot_be_read_back_is_unverified_not_confirmed():
 
     payload = b"hello"
     adapter = HandlerGraphAdapter(
-        {("PUT", f"{ITEM_ENCODED_PATH}/content"): DriveItem(id=ITEM, name="b.txt", size=len(payload))}
+        {("PUT", f"{ITEM_ENCODED_PATH}/content"): DriveItem(id=ITEM, name="b.txt", size=len(payload), e_tag="committed")}
     )
 
     result = run(
@@ -720,7 +721,7 @@ def test_a_caller_may_explicitly_skip_the_confirmation_read():
 
     payload = b"hello"
     adapter = HandlerGraphAdapter(
-        {("PUT", f"{ITEM_ENCODED_PATH}/content"): DriveItem(id=ITEM, name="b.txt", size=len(payload))}
+        {("PUT", f"{ITEM_ENCODED_PATH}/content"): DriveItem(id=ITEM, name="b.txt", size=len(payload), e_tag="committed")}
     )
 
     result = run(
@@ -755,7 +756,7 @@ def test_a_rename_conflict_policy_is_confirmed_against_the_item_the_session_comm
     rename_adapter = HandlerGraphAdapter(
         {
             ("POST", f"{ITEM_ENCODED_PATH}/createUploadSession"): session,
-            ("GET", "/drives/drive/items/item"): drive_item(size=len(payload), name="b (2).txt"),
+            ("GET", "/drives/drive/items/item"): DriveItem(id=ITEM, size=len(payload), name="b (2).txt", e_tag='"committed,1"'),
         }
     )
 
@@ -785,11 +786,10 @@ def test_a_rename_conflict_policy_is_confirmed_against_the_item_the_session_comm
 
     reconciliation = result["reconciliation"]
     # The write landed: what was checked is the committed item's size and identity, and the name
-    # is reported as *not* compared rather than falsely confirmed or falsely reported as an
-    # incident. The tag is opportunistic: the fake read reports none, so it drops out of
-    # ``compared`` instead of downgrading a confirmation the declared fields support.
+    # is reported as *not* compared, since rename permits a different name. The read's tag
+    # must match the committed version, not merely the item identity.
     assert reconciliation["status"] == "confirmed"
-    assert reconciliation["compared"] == ["size", "id"]
+    assert reconciliation["compared"] == ["size", "etag", "id"]
     assert reconciliation["observed"]["size"] == len(payload)
     assert "name" not in reconciliation["expected"]
     # The read-back went to the committed item, never to the stale requested path.
@@ -804,8 +804,8 @@ def test_a_size_that_contradicts_the_write_is_reported_as_a_mismatch_not_a_retry
     payload = b"x" * 4096
     adapter = HandlerGraphAdapter(
         {
-            ("PUT", f"{ITEM_ENCODED_PATH}/content"): DriveItem(id=ITEM, name="b.txt", size=len(payload)),
-            ("GET", ITEM_ENCODED_PATH): drive_item(size=len(payload) - 1, name="b.txt"),
+            ("PUT", f"{ITEM_ENCODED_PATH}/content"): DriveItem(id=ITEM, name="b.txt", size=len(payload), e_tag="committed"),
+            ("GET", f"/drives/{DRIVE}/items/{ITEM}"): DriveItem(id=ITEM, size=len(payload) - 1, name="b.txt", e_tag="committed"),
         }
     )
 

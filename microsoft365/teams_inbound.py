@@ -19,7 +19,7 @@ completely:
    refused: assuming a session for an unknown identity is how one tenant's message lands in
    another tenant's conversation.
 4. **Deliveries are deduplicated.** Bot Framework retries an Activity until it gets a 2xx. The
-   same activity id must not reach a session twice.
+   same activity id must not reach a session twice within the bound tenant and conversation.
 
 Separation from Graph, per the project's own architecture rule
 --------------------------------------------------------------
@@ -41,9 +41,12 @@ import math
 import threading
 import time
 from dataclasses import dataclass, field
-from typing import Any, Callable, Iterable, Mapping, Sequence
+from typing import TYPE_CHECKING, Any, Callable, Iterable, Mapping, Sequence
 
 from .errors import MESSAGES, GraphError
+
+if TYPE_CHECKING:
+    from .teams_loopback import ReplyRoute
 
 #: The only Activity types this boundary accepts. ``message`` is what a user typed; the
 #: lifecycle events (``conversationUpdate``, ``typing``, ``messageReaction``) are how a session
@@ -67,6 +70,8 @@ DEFAULT_DEDUPE_CAPACITY = 4096
 INVALID_ACTIVITY = "invalid_activity"
 UNSUPPORTED_ACTIVITY_TYPE = "unsupported_activity_type"
 INVALID_TOKEN = "invalid_token"
+CHANNEL_NOT_ALLOWED = "channel_not_allowed"
+TEAMS_CHANNEL_ID = "msteams"
 TOKEN_EXPIRED = "token_expired"
 TOKEN_NOT_YET_VALID = "token_not_yet_valid"
 TOKEN_AUDIENCE_MISMATCH = "token_audience_mismatch"
@@ -80,6 +85,7 @@ _ACTIONS = {
     INVALID_ACTIVITY: "send a well-formed Bot Framework activity",
     UNSUPPORTED_ACTIVITY_TYPE: "only message and conversation lifecycle activities are accepted",
     INVALID_TOKEN: "send a bot framework activity with a valid bearer token",
+    CHANNEL_NOT_ALLOWED: "send the activity through an endorsed teams channel",
     TOKEN_EXPIRED: "the activity token is stale; bot framework will retry with a fresh one",
     TOKEN_NOT_YET_VALID: "retry the activity; its token is not valid yet on this clock",
     TOKEN_AUDIENCE_MISMATCH: "the token was not issued for this bot registration",
@@ -89,6 +95,9 @@ _ACTIONS = {
     IDENTITY_BOUND_TO_ANOTHER_SESSION: "unbind the identity before rebinding it",
     REGISTRY_REENTERED: "make the handoff callback idempotent and keep it out of the registry",
 }
+
+
+INBOUND_REFUSAL_STATUSES = frozenset(_ACTIONS)
 
 
 class InboundTeamsError(GraphError):
@@ -268,6 +277,7 @@ def parse_activity(payload: Any) -> Activity:
 # --------------------------------------------------------------------------- token verification
 
 VerifySignature = Callable[[str, Sequence[Mapping], str, str | None], Mapping]
+SigningKeys = Iterable[Mapping] | Callable[[], Iterable[Mapping]]
 
 #: Failures that mean *we* could not check the token rather than that the token is bad. Kept
 #: deliberately small and unambiguous: anything about the token itself stays an auth refusal,
@@ -332,11 +342,32 @@ def _claims_via_pyjwt(token: str, keys: Sequence[Mapping], algorithm: str, audie
         raise InboundTeamsError("configuration_error", status=INVALID_TOKEN) from exc
 
 
+def _check_endorsements(keys: Sequence[Mapping], kid: Any) -> None:
+    # Once the set publishes endorsements, require an unambiguous endorsement on the
+    # same key ID used for signature verification, not on another key in the set.
+    if not any(isinstance(key, Mapping) and "endorsements" in key for key in keys):
+        return
+    matching = [key for key in keys if isinstance(key, Mapping) and key.get("kid") == kid]
+    endorsements = matching[0].get("endorsements") if kid and len(matching) == 1 else None
+    if not isinstance(endorsements, list) or TEAMS_CHANNEL_ID not in endorsements:
+        raise InboundTeamsError("permission_denied", status=CHANNEL_NOT_ALLOWED)
+
+
+def _numeric_date(value: Any) -> int | float:
+    try:
+        if type(value) in {int, float} and math.isfinite(value):
+            return value
+    except OverflowError:
+        # Integers outside the representable timestamp range are not NumericDates.
+        raise InboundTeamsError("authentication_required", status=INVALID_TOKEN) from None
+    raise InboundTeamsError("authentication_required", status=INVALID_TOKEN)
+
+
 def verify_activity_token(
     token: Any,
     *,
     audience: str,
-    keys: Iterable[Mapping] | None = None,
+    keys: SigningKeys | None = None,
     verify_signature: VerifySignature | None = None,
     issuers: Sequence[str] = BOT_FRAMEWORK_ISSUERS,
     algorithm: str = ACCEPTED_ALGORITHM,
@@ -354,6 +385,7 @@ def verify_activity_token(
     3. **Issuer** -- Bot Framework only.
     4. **Lifetime** -- against one explicit clock and one explicit leeway, not the library's
        implicit defaults.
+    5. **Teams endorsement** on the signing key, when the key set includes endorsement metadata.
 
     ``verify_signature`` is the seam that makes this testable offline; production leaves it
     unset and gets real JWKS verification. **Fetching and caching the published key set is the
@@ -384,7 +416,12 @@ def verify_activity_token(
         raise InboundTeamsError("authentication_required", status=TOKEN_ALGORITHM_NOT_ALLOWED)
 
     try:
-        claims = claims_verifier(token, tuple(keys or ()), algorithm, audience)
+        resolved_keys = keys() if callable(keys) else keys
+        key_set = tuple(resolved_keys) if resolved_keys is not None else ()
+    except Exception:  # noqa: BLE001 - obtaining signing keys is an operational failure
+        raise InboundTeamsError("configuration_error", status=INVALID_TOKEN) from None
+    try:
+        claims = claims_verifier(token, key_set, algorithm, audience)
     except InboundTeamsError:
         raise
     except _OPERATIONAL_VERIFICATION_FAILURES:
@@ -411,15 +448,14 @@ def verify_activity_token(
         raise InboundTeamsError("authentication_required", status=TOKEN_ISSUER_MISMATCH)
 
     current = time.time() if now is None else now
-    expires = claims.get("exp")
-    if (isinstance(expires, bool) or not isinstance(expires, (int, float))
-            or (isinstance(expires, float) and not math.isfinite(expires))):
-        raise InboundTeamsError("authentication_required", status=INVALID_TOKEN)
+    expires = _numeric_date(claims.get("exp"))
     if current >= expires + leeway_seconds:
         raise InboundTeamsError("authentication_required", status=TOKEN_EXPIRED)
-    not_before = claims.get("nbf")
-    if isinstance(not_before, (int, float)) and current + leeway_seconds < float(not_before):
-        raise InboundTeamsError("authentication_required", status=TOKEN_NOT_YET_VALID)
+    if "nbf" in claims:
+        not_before = _numeric_date(claims["nbf"])
+        if current + leeway_seconds < not_before:
+            raise InboundTeamsError("authentication_required", status=TOKEN_NOT_YET_VALID)
+    _check_endorsements(key_set, header.get("kid"))
     return claims
 
 
@@ -491,6 +527,13 @@ def _refuse_reentrancy() -> None:
         raise InboundTeamsError("internal_error", status=REGISTRY_REENTERED)
 
 
+@dataclass(frozen=True)
+class _SessionBinding:
+    # The record itself is the revision. Rebinding cannot resurrect an admitted snapshot.
+    session_id: str
+    reply_route: ReplyRoute | None = None
+
+
 class ConversationRegistry:
     """Binds external identities to Hermes sessions, and deduplicates deliveries.
 
@@ -508,9 +551,9 @@ class ConversationRegistry:
         if isinstance(dedupe_capacity, bool) or not isinstance(dedupe_capacity, int) or dedupe_capacity < 1:
             raise InboundTeamsError("validation_error", status=INVALID_ACTIVITY)
         self._capacity = dedupe_capacity
-        self._bindings: dict[tuple[str, str, str], str] = {}
+        self._bindings: dict[tuple[str, str, str], _SessionBinding] = {}
         self._sessions: dict[str, set[tuple[str, str, str]]] = {}
-        self._delivered: dict[str, None] = {}
+        self._delivered: dict[tuple[str, str, str], None] = {}
         self._delivery_lock = threading.Lock()
 
     # ---------------------------------------------------------------- bindings
@@ -528,9 +571,11 @@ class ConversationRegistry:
         key = identity.as_key()
         with self._delivery_lock:
             existing = self._bindings.get(key)
-            if existing is not None and existing != session_id:
-                raise InboundTeamsError("validation_error", status=IDENTITY_BOUND_TO_ANOTHER_SESSION)
-            self._bindings[key] = session_id
+            if existing is not None:
+                if existing.session_id != session_id:
+                    raise InboundTeamsError("validation_error", status=IDENTITY_BOUND_TO_ANOTHER_SESSION)
+                return
+            self._bindings[key] = _SessionBinding(session_id)
             self._sessions.setdefault(session_id, set()).add(key)
 
     def unbind(self, identity: Identity) -> bool:
@@ -538,9 +583,10 @@ class ConversationRegistry:
         _refuse_reentrancy()
         key = identity.as_key()
         with self._delivery_lock:
-            session_id = self._bindings.pop(key, None)
-            if session_id is None:
+            binding = self._bindings.pop(key, None)
+            if binding is None:
                 return False
+            session_id = binding.session_id
             bound = self._sessions.get(session_id)
             if bound is not None:
                 bound.discard(key)
@@ -554,10 +600,13 @@ class ConversationRegistry:
         There is no default session and no "first available" session: an unbound sender is
         refused, because guessing is how a message reaches a conversation it does not belong to.
         """
-        session_id = self._bindings.get(identity.as_key())
-        if session_id is None:
+        return self._binding_for(identity).session_id
+
+    def _binding_for(self, identity: Identity) -> _SessionBinding:
+        binding = self._bindings.get(identity.as_key())
+        if binding is None:
             raise InboundTeamsError("validation_error", status=UNKNOWN_IDENTITY)
-        return session_id
+        return binding
 
     def identities_for(self, session_id: str) -> tuple[Identity, ...]:
         return tuple(
@@ -566,22 +615,29 @@ class ConversationRegistry:
 
     # ---------------------------------------------------------------- deliveries
 
-    def already_delivered(self, activity_id: str) -> bool:
+    @staticmethod
+    def _delivery_key(activity_id: str, identity: Identity) -> tuple[str, str, str]:
         if not isinstance(activity_id, str) or not activity_id:
             raise InboundTeamsError("validation_error", status=INVALID_ACTIVITY)
-        return activity_id in self._delivered
+        return identity.tenant_id, identity.conversation_id, activity_id
 
-    def mark_delivered(self, activity_id: str) -> None:
+    def already_delivered(self, activity_id: str, *, identity: Identity) -> bool:
+        return self._delivery_key(activity_id, identity) in self._delivered
+
+    def mark_delivered(self, activity_id: str, *, identity: Identity) -> None:
         """Record a delivery, evicting the oldest entry past the capacity.
 
         Bounded on purpose: retries arrive within minutes, so a small window catches every real
         duplicate, and an unbounded set would be a memory exhaustion path fed by the network.
         """
         _refuse_reentrancy()
-        if not isinstance(activity_id, str) or not activity_id:
-            raise InboundTeamsError("validation_error", status=INVALID_ACTIVITY)
-        self._delivered.pop(activity_id, None)
-        self._delivered[activity_id] = None
+        key = self._delivery_key(activity_id, identity)
+        with self._delivery_lock:
+            self._mark_delivered_locked(key)
+
+    def _mark_delivered_locked(self, key: tuple[str, str, str]) -> None:
+        self._delivered.pop(key, None)
+        self._delivered[key] = None
         while len(self._delivered) > self._capacity:
             oldest = next(iter(self._delivered))
             self._delivered.pop(oldest, None)
@@ -595,6 +651,8 @@ class InboundDecision:
     identity: Identity
     activity: Activity
     duplicate: bool = False
+    _binding: _SessionBinding | None = field(default=None, repr=False, compare=False)
+    _registry: ConversationRegistry | None = field(default=None, repr=False, compare=False)
 
     def to_result(self) -> dict:
         """The rendered envelope.
@@ -620,7 +678,7 @@ def admit_activity(
     payload: Any,
     registry: ConversationRegistry,
     audience: str,
-    keys: Iterable[Mapping] | None = None,
+    keys: SigningKeys | None = None,
     verify_signature: VerifySignature | None = None,
     issuers: Sequence[str] = BOT_FRAMEWORK_ISSUERS,
     leeway_seconds: int = DEFAULT_LEEWAY_SECONDS,
@@ -633,7 +691,8 @@ def admit_activity(
 
     1. the token is verified -- an unauthenticated body is never parsed for meaning;
     2. the Activity is projected onto the closed field set;
-    3. the identity is correlated to a bound session, or refused;
+    3. the signed service URL must match the root service URL exactly, the channel must be Teams,
+       and the identity is correlated to a bound session, or refused;
     4. a repeat delivery is reported as a duplicate, not delivered again.
 
     A duplicate is returned as a decision with ``duplicate=True`` rather than raised: the correct
@@ -652,7 +711,7 @@ def admit_activity(
     token = authorization_bearer(authorization)
     if token is None:
         raise InboundTeamsError("authentication_required", status=INVALID_TOKEN)
-    verify_activity_token(
+    claims = verify_activity_token(
         token,
         audience=audience,
         keys=keys,
@@ -662,6 +721,15 @@ def admit_activity(
         now=now,
     )
     activity = parse_activity(payload)
+    # Compare against the original root field as well as the validated projection: no trimming
+    # or other normalization can make two different values equivalent for authentication.
+    signed_url = claims.get("serviceUrl")
+    if not isinstance(signed_url, str) or not activity.service_url or (
+        signed_url != activity.service_url or signed_url != payload.get("serviceUrl")
+    ):
+        raise InboundTeamsError("authentication_required", status=INVALID_TOKEN)
+    if payload.get("channelId") != TEAMS_CHANNEL_ID:
+        raise InboundTeamsError("permission_denied", status=CHANNEL_NOT_ALLOWED)
     identity = identity_of(activity)
 
     if activity.activity_id is None:
@@ -671,11 +739,12 @@ def admit_activity(
 
     # Serialize binding lookup, check, handoff and commit against bind/unbind.
     # A failed handoff leaves the id retryable; a re-entrant callback is refused, not deadlocked.
+    delivery_key = registry._delivery_key(activity.activity_id, identity)
     with registry._delivery_lock:
-        session_id = registry.session_for(identity)
-        if registry.already_delivered(activity.activity_id):
-            return InboundDecision(session_id, identity, activity, duplicate=True)
-        decision = InboundDecision(session_id, identity, activity, duplicate=False)
+        binding = registry._binding_for(identity)
+        if delivery_key in registry._delivered:
+            return InboundDecision(binding.session_id, identity, activity, duplicate=True)
+        decision = InboundDecision(binding.session_id, identity, activity, _binding=binding, _registry=registry)
         if on_activity is not None:
             _IN_HANDOFF.active = True
             try:
@@ -684,5 +753,5 @@ def admit_activity(
                 raise RuntimeError("activity handoff failed") from exc
             finally:
                 _IN_HANDOFF.active = False
-        registry.mark_delivered(activity.activity_id)
+        registry._mark_delivered_locked(delivery_key)
         return decision

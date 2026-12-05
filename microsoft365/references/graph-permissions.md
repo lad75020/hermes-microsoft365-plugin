@@ -73,7 +73,7 @@ client, approval or token work happens.
 
 ### Implementation status legend
 
-- `implemented` -- every endpoint the operation uses is pinned by a strict offline request-contract test and a registered handler. Reads may be executable when explicitly included in the registry set; writes remain withheld until CORE-1/CORE-2.
+- `implemented` -- every endpoint the operation uses is pinned by a strict offline request-contract test and a registered handler. Executability is determined by the operation's authentication-mode support; executable writes require host approval. Binding approval to final arguments remains a host responsibility, not a prerequisite for promotion.
 
 ## Microsoft To Do endpoint claims
 

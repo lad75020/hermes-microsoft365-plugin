@@ -67,7 +67,7 @@ def activity_payload(
 
 
 def claims(*, audience=AUDIENCE, issuer=BOT_FRAMEWORK_ISSUERS[0], exp=NOW + 300, nbf=NOW - 10):
-    return {"aud": audience, "iss": issuer, "exp": exp, "nbf": nbf}
+    return {"aud": audience, "iss": issuer, "exp": exp, "nbf": nbf, "serviceUrl": activity_payload()["serviceUrl"]}
 
 
 def verifier(claim_set=None, *, raises=None):
@@ -459,27 +459,27 @@ def test_a_blank_session_id_is_refused():
 
 def test_a_delivered_activity_is_remembered():
     registry = ConversationRegistry()
-    assert registry.already_delivered("a-1") is False
-    registry.mark_delivered("a-1")
-    assert registry.already_delivered("a-1") is True
+    assert registry.already_delivered("a-1", identity=Identity(TENANT, SENDER, CONVERSATION)) is False
+    registry.mark_delivered("a-1", identity=Identity(TENANT, SENDER, CONVERSATION))
+    assert registry.already_delivered("a-1", identity=Identity(TENANT, SENDER, CONVERSATION)) is True
 
 
 def test_deduplication_is_bounded_and_evicts_the_oldest():
     """The window is bounded on purpose: an unbounded set is a network-fed memory leak."""
     registry = ConversationRegistry(dedupe_capacity=3)
     for index in range(3):
-        registry.mark_delivered(f"a-{index}")
-    registry.mark_delivered("a-3")
-    assert registry.already_delivered("a-3") is True
-    assert registry.already_delivered("a-0") is False  # evicted
+        registry.mark_delivered(f"a-{index}", identity=Identity(TENANT, SENDER, CONVERSATION))
+    registry.mark_delivered("a-3", identity=Identity(TENANT, SENDER, CONVERSATION))
+    assert registry.already_delivered("a-3", identity=Identity(TENANT, SENDER, CONVERSATION)) is True
+    assert registry.already_delivered("a-0", identity=Identity(TENANT, SENDER, CONVERSATION)) is False  # evicted
 
 
 def test_remarking_the_same_delivery_does_not_grow_the_window():
     registry = ConversationRegistry(dedupe_capacity=2)
-    registry.mark_delivered("a-1")
-    registry.mark_delivered("a-2")
-    registry.mark_delivered("a-1")
-    assert registry.already_delivered("a-2") is True  # a re-mark did not evict it
+    registry.mark_delivered("a-1", identity=Identity(TENANT, SENDER, CONVERSATION))
+    registry.mark_delivered("a-2", identity=Identity(TENANT, SENDER, CONVERSATION))
+    registry.mark_delivered("a-1", identity=Identity(TENANT, SENDER, CONVERSATION))
+    assert registry.already_delivered("a-2", identity=Identity(TENANT, SENDER, CONVERSATION)) is True  # a re-mark did not evict it
 
 
 def test_a_nonsense_capacity_is_refused():

@@ -438,7 +438,8 @@ def test_registered_dispatch_preserves_execution_error_envelope(monkeypatch):
 
     assert payload == {
         "error": "service_error",
-        "message": str(ExecutionError("service_error", MESSAGES["service_error"])),
+        "message": MESSAGES["service_error"],
+        "retryable": False,
     }
 
 
