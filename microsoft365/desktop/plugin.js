@@ -353,6 +353,71 @@ function LocalGraphChecks({ ctx }) {
   ] });
 }
 
+const IDENTITY_FIELDS = [["tenant_id", "Tenant ID"], ["client_id", "Client ID"], ["user_id", "User ID"]];
+
+function identityScope() {
+  return JSON.stringify([host.state?.connectionId?.get?.(), host.state?.profile?.get?.()]);
+}
+
+function IdentityForm({ configuration, refreshPreflight }) {
+  const [values, setValues] = useState({});
+  const [message, setMessage] = useState("");
+  const [saving, setSaving] = useState(false);
+  const inFlight = useRef(false);
+  const { current: scope } = useRef(identityScope());
+  const profileLabel = JSON.parse(scope)[1] || "default";
+  const submit = async (event) => {
+    event.preventDefault();
+    if (inFlight.current || identityScope() !== scope) return;
+    const updates = Object.fromEntries(IDENTITY_FIELDS.flatMap(([key]) => {
+      const value = values[key]?.trim();
+      return value ? [[key, value]] : [];
+    }));
+    if (!Object.keys(updates).length) return;
+    const profile = host.state?.profile?.get?.();
+    inFlight.current = true;
+    setSaving(true);
+    setMessage("");
+    try {
+      const result = await host.request("plugins.manage", {
+        action: "settings", key: "microsoft365", values: updates, ...(profile ? { profile } : {}),
+      });
+      if (identityScope() !== scope) return;
+      if (!result?.ok || !Array.isArray(result.written) || !Object.keys(updates).every((key) => result.written.includes(key))) {
+        throw new Error("Identity settings save not confirmed.");
+      }
+      setValues({});
+      await Promise.all([configuration.refetch(), refreshPreflight?.()]);
+      if (identityScope() === scope) setMessage("Identity settings saved.");
+    } catch {
+      if (identityScope() === scope) setMessage("Could not confirm the save. Check the current configuration before retrying.");
+    } finally {
+      inFlight.current = false;
+      setSaving(false);
+    }
+  };
+
+  return jsx("form", { onSubmit: submit, autoComplete: "off", children: [
+    jsx(QueryMessage, { query: configuration, loading: "Loading configuration…", error: "Could not load configuration." }),
+    jsx("p", { children: `Editing the active Hermes profile: ${profileLabel}. Leave a field blank to keep its current value.` }),
+    ...IDENTITY_FIELDS.map(([key, label]) => jsx("label", { style: { display: "block", marginBottom: "12px" }, children: [
+      jsx("span", { children: label }),
+      jsx("input", { type: "text", value: values[key] ?? "", maxLength: 320, spellCheck: false, disabled: saving,
+        placeholder: configuration.data?.[`${key}_configured`] ? "Configured (unchanged)" : "Not configured",
+        style: { display: "block", width: "100%", maxWidth: "36rem", padding: "8px", color: "var(--ui-text-primary)", background: "transparent", border: "1px solid var(--ui-stroke-secondary)", borderRadius: "6px" },
+        onChange: (event) => { const value = event.target.value; setValues((current) => ({ ...current, [key]: value })); setMessage(""); } }),
+    ] }, key)),
+    jsx(Button, { type: "submit", disabled: saving || !Object.values(values).some((value) => value.trim()), children: saving ? "Saving…" : "Save identity" }),
+    message ? jsx("p", { role: "status", children: message }) : null,
+    jsx("p", { children: ["Set or replace the client secret separately using the masked prompt from ", jsx("code", { children: "hermes plugins config microsoft365" }), "."] }),
+  ] });
+}
+
+function IdentitySettingsPage({ ctx }) {
+  const configuration = useDashboardQuery(ctx, "/configuration", isConfigurationResponse);
+  return jsx(Section, { title: "Microsoft 365 identity", children: jsx(IdentityForm, { configuration }, identityScope()) });
+}
+
 function Microsoft365Page({ ctx }) {
   const [draft, setDraft] = useState(INITIAL_DRAFT);
   const [loaded, setLoaded] = useState(false);
@@ -460,7 +525,6 @@ function Microsoft365Page({ ctx }) {
     jsx("header", { children: [
       jsx("div", { style: { display: "flex", alignItems: "center", gap: "10px" }, children: [
         jsx("h1", { style: { ...textStyle("26px"), margin: 0 }, children: "Connect Microsoft 365 to Hermes" }),
-        jsx(Badge, { children: "Alpha" }),
       ] }),
       jsx("p", { style: textStyle("14px", "var(--ui-text-secondary)"), children: "Local, secure setup for reviewing capabilities before any integration." }),
     ] }),
@@ -480,15 +544,7 @@ function Microsoft365Page({ ctx }) {
       jsx(Card, { title: "Managed application (Application)", description: "The application acts according to configuration managed by your tenant.", selected: draft.mode === "application", onClick: () => update({ mode: "application" }), children: jsx("span", { style: textStyle("12px", "var(--ui-text-tertiary)"), children: "Available for local review" }) }),
       jsx(Card, { title: "Microsoft account (Delegated)", description: "Hermes would act on behalf of the signed-in person, respecting their own access.", disabled: true, selected: false, children: jsx("span", { style: textStyle("12px", "var(--ui-text-tertiary)"), children: "Unavailable in this initial version" }) }),
     ] }) : null,
-    draft.step === 2 ? jsx(Section, { title: "Identity", children: [
-      jsx(QueryMessage, { query: configuration, loading: "Loading configuration…", error: "Could not load configuration." }),
-      configuration.data ? jsx("ul", { children: [
-        jsx("li", { children: `Tenant ID: ${configuration.data.tenant_id_configured ? "Configured" : "Not configured"}` }),
-        jsx("li", { children: `Client ID: ${configuration.data.client_id_configured ? "Configured" : "Not configured"}` }),
-        jsx("li", { children: `User ID: ${configuration.data.user_id_configured ? "Configured" : "Not configured"}` }),
-      ] }) : null,
-      jsx("p", { children: "Manage identity settings in Settings → Plugins → Microsoft 365." }),
-    ] }) : null,
+    draft.step === 2 ? jsx(Section, { title: "Identity", children: jsx(IdentityForm, { configuration, refreshPreflight: preflight.refetch }, identityScope()) }) : null,
     draft.step === 0 ? jsx(Section, { title: "Available capabilities", children: [
       jsx(QueryMessage, { query: capabilities, loading: "Loading capabilities…", error: "Could not load capabilities.", empty: "No capabilities were published by the dashboard." }),
       capabilityRows.length ? jsx("p", { role: "status", "aria-live": "polite", style: textStyle("13px", "var(--ui-text-secondary)"), children: `${selectedCount} operation(s) selected out of ${capabilityRows.length}. Operations unavailable in this authentication mode are visible but disabled. Selected writes still require host approval.` }) : null,
@@ -527,6 +583,7 @@ export default {
   name: "Microsoft 365",
   defaultEnabled: false,
   register(ctx) {
+    ctx.registerSettingsPage?.({ id: "identity", title: "Microsoft 365", icon: "cloud", render: () => jsx(IdentitySettingsPage, { ctx }) });
     ctx.register({ id: "microsoft365-route", area: ROUTES_AREA, data: { path: "/microsoft365" }, render: () => jsx(Microsoft365Page, { ctx }) });
     ctx.register({ id: "microsoft365-sidebar", area: SIDEBAR_NAV_AREA, data: { path: "/microsoft365", label: "Microsoft 365", codicon: "cloud" } });
     ctx.register({ id: "microsoft365-command", area: PALETTE_AREA, data: { label: "Configure Microsoft 365", keywords: ["Microsoft", "365", "configuration"] }, run: () => host.navigate("/microsoft365") });

@@ -2,7 +2,7 @@ name: microsoft365
 version: 0.1.0a4
 manifest_version: 2
 api_version: 1
-description: "Pre-release Microsoft 365 Graph tools for Hermes"
+description: "Microsoft 365 Graph tools for Hermes"
 author: Fabio Motta
 kind: standalone
 license: MIT

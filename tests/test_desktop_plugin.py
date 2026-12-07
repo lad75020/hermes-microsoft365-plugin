@@ -11,8 +11,9 @@ def test_desktop_shell_uses_sanitized_dashboard_queries_and_is_registered():
     assert "SIDEBAR_NAV_AREA" in source
     assert "PALETTE_AREA" in source
     assert "'/microsoft365'" in source or '"/microsoft365"' in source
-    for text in ("Microsoft 365", "Alpha", "does not contact Microsoft", "Delegated", "Application"):
+    for text in ("Microsoft 365", "does not contact Microsoft", "Delegated", "Application"):
         assert text in source
+    assert 'children: "Alpha"' not in source
     assert "useQuery" in source
     for endpoint in ("/configuration", "/capabilities", "/preflight"):
         assert f'"{endpoint}"' in source
@@ -75,7 +76,7 @@ for (const [mode, kind, permission, label] of [
 
 def test_permission_helper_does_not_render_identifiers_or_claim_approval():
     source = PLUGIN.read_text(encoding="utf-8")
-    helper = source[source.index("function sanitizeCapabilityRow"):source.index("function Microsoft365Page")]
+    helper = source[source.index("function sanitizeCapabilityRow"):source.index("const IDENTITY_FIELDS")]
     for forbidden in (
         "tenant_id", "client_id", "user_id", "access_token", "client_secret",
         "admin-consent", "admin consent granted", "approval complete", "consent has been granted",
@@ -173,6 +174,7 @@ assert(sections().includes('Available capabilities'));
 click('Continue');
 click('Continue');
 assert.deepEqual(sections(), ['Identity']);
+assert(nodes(render()).some(node => node.type === IdentityForm));
 click('Continue');
 assert.deepEqual(sections(), ['Authorisation Check']);
 assert(nodes(render()).some(node => node.type === LocalGraphChecks));
@@ -212,6 +214,58 @@ button.onClick().then(() => {
     ['img', 'Not granted', '✕', 'var(--destructive)']);
   assert.equal(cells[4], 'Unknown');
 }).catch(error => { console.error(error); process.exitCode = 1; });
+"""
+    result = subprocess.run(["node", "-"], input=script, capture_output=True, text=True, check=False)
+    assert result.returncode == 0, result.stderr
+
+
+def test_identity_form_saves_only_changed_ids_to_the_active_profile():
+    source = PLUGIN.read_text(encoding="utf-8")
+    script = """
+const assert = require('node:assert/strict');
+const jsx = (type, props) => ({type, ...props});
+const Button = 'button', QueryMessage = 'query-message', Section = 'section';
+const ROUTES_AREA = 'routes', SIDEBAR_NAV_AREA = 'sidebar', PALETTE_AREA = 'palette';
+let profile = 'fixture', cursor = 0, refreshed = 0;
+const state = [], calls = [];
+function useState(initial) {
+  const i = cursor++;
+  if (!(i in state)) state[i] = initial;
+  return [state[i], value => state[i] = typeof value === 'function' ? value(state[i]) : value];
+}
+const useRef = initial => useState({current: initial})[0];
+const host = {state: {profile: {get: () => profile}}, request: async (...args) => {
+  calls.push(args);
+  return {ok: true, written: ['client_id']};
+}};
+const configuration = {data: {tenant_id_configured: true}, refetch: async () => ++refreshed};
+const useDashboardQuery = () => configuration;
+const isConfigurationResponse = () => true;
+""" + source[source.index("const IDENTITY_FIELDS"):source.index("function Microsoft365Page")] + "\nconst plugin = " + source[source.index("export default") + len("export default"):] + """
+let settingsPage;
+plugin.register({register() {}, registerSettingsPage: page => settingsPage = page});
+assert.equal(settingsPage.title, 'Microsoft 365');
+assert.equal(settingsPage.render().type, IdentitySettingsPage);
+assert.equal(IdentitySettingsPage({ctx: {}}).children.type, IdentityForm);
+const form = () => { cursor = 0; return IdentityForm({configuration}); };
+const field = name => form().children.find(node => node?.type === 'label' && node.children[0].children === name).children[1];
+const event = {preventDefault() {}};
+(async () => {
+  assert.equal(field('Tenant ID').placeholder, 'Configured (unchanged)');
+  await form().onSubmit(event);
+  assert.equal(calls.length, 0);
+  field('Client ID').onChange({target: {value: ' fixture-client '}});
+  const pending = form();
+  profile = 'other';
+  await pending.onSubmit(event);
+  assert.equal(calls.length, 0);
+  profile = 'fixture';
+  await form().onSubmit(event);
+  assert.deepEqual(calls, [['plugins.manage', {action: 'settings', key: 'microsoft365', profile: 'fixture', values: {client_id: 'fixture-client'}}]]);
+  assert.equal(refreshed, 1);
+  assert.equal(field('Client ID').value, '');
+  assert(form().children.some(node => node?.children === 'Identity settings saved.'));
+})().catch(error => { console.error(error); process.exitCode = 1; });
 """
     result = subprocess.run(["node", "-"], input=script, capture_output=True, text=True, check=False)
     assert result.returncode == 0, result.stderr
