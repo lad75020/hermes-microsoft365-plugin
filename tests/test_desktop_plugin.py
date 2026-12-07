@@ -93,7 +93,7 @@ def test_wizard_has_explicit_progression_gates_for_each_step():
     assert "capabilities.isLoading" in source
     assert "capabilities.isError" in source
     assert "capabilities.data.operations.length > 0" in source
-    assert 'mode === "application"' in source
+    assert "draft.mode" not in source
     assert "configuration.isLoading" in source
     assert "configuration.isError" in source
     assert "configuration.data" in source
@@ -168,7 +168,14 @@ function click(label) {
   button.onClick();
 }
 click('Continue');
-assert.deepEqual(sections(), ['Access mode'], 'Continue must replace the Features panel');
+assert.deepEqual(sections(), ['Entra conf'], 'Continue must replace the Features panel');
+const entra = nodes(render()).find(node => node.type === Section);
+assert(nodes(render()).some(node => node['aria-current'] === 'step' && node.children === '2. Entra conf'));
+const reminders = nodes(entra).filter(node => node.type === 'li').map(node => node.children);
+for (const reminder of ['App registrations', 'Microsoft Graph → Application permissions', 'Grant admin consent', 'Authorisation Check']) {
+  assert(reminders.some(text => text.includes(reminder)));
+}
+assert(!nodes(entra).some(node => node.type === Button || node.type === 'input'));
 click('Previous');
 assert(sections().includes('Available capabilities'));
 click('Continue');

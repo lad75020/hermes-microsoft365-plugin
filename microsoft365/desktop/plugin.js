@@ -3,8 +3,8 @@ import { useEffect, useRef, useState } from "react";
 import { jsx } from "react/jsx-runtime";
 
 const STORAGE_KEY = "microsoft365.desktop-draft";
-const STEPS = ["Features", "Access mode", "Identity", "Authorisation Check", "Review"];
-const INITIAL_DRAFT = { step: 0, mode: "application", selected: [] };
+const STEPS = ["Features", "Entra conf", "Identity", "Authorisation Check", "Review"];
+const INITIAL_DRAFT = { step: 0, selected: [] };
 const MAX_SELECTED_OPERATIONS = 64;
 
 function isRecord(value) {
@@ -63,7 +63,7 @@ function useDashboardQuery(ctx, path, guard) {
   });
 }
 
-function canAdvanceFromStep(step, { mode, capabilities, configuration, preflight }) {
+function canAdvanceFromStep(step, { capabilities, configuration, preflight }) {
   if (step === 0) {
     return !capabilities.isLoading
       && !capabilities.isError
@@ -71,17 +71,17 @@ function canAdvanceFromStep(step, { mode, capabilities, configuration, preflight
       && Array.isArray(capabilities.data.operations)
       && capabilities.data.operations.length > 0;
   }
-  if (step === 1) return mode === "application";
+
   if (step === 2) return !configuration.isLoading && !configuration.isError && Boolean(configuration.data);
   if (step === 3) return !preflight.isLoading && !preflight.isError && Boolean(preflight.data) && preflight.data.locally_ready === true;
   return true;
 }
 
-function blockedStepMessage(step, { mode, capabilities, configuration, preflight }) {
+function blockedStepMessage(step, { capabilities, configuration, preflight }) {
   if (step === 0 && (capabilities.isLoading || capabilities.isError || !capabilities.data || capabilities.data.operations.length === 0)) {
     return "Cannot continue: wait for a valid, non-empty capabilities list.";
   }
-  if (step === 1 && mode !== "application") return "Only Application mode is available in this version.";
+
   if (step === 2 && (configuration.isLoading || configuration.isError || !configuration.data)) {
     return "Cannot continue: configuration must load before proceeding.";
   }
@@ -102,25 +102,6 @@ function textStyle(size, color) {
   return { fontSize: size, color: color || "var(--ui-text-primary)" };
 }
 
-function Card({ title, description, disabled, selected, onClick, children }) {
-  return jsx("button", {
-    type: "button", disabled, onClick,
-    style: {
-      display: "block", width: "100%", textAlign: "left", padding: "16px", marginBottom: "12px",
-      borderRadius: "10px", border: `1px solid ${selected ? "var(--ui-accent)" : "var(--ui-stroke-secondary)"}`,
-      background: "var(--ui-background-secondary)", color: "var(--ui-text-primary)", opacity: disabled ? 0.55 : 1,
-      cursor: disabled ? "not-allowed" : "pointer",
-    },
-    children: [
-      jsx("div", { style: { display: "flex", justifyContent: "space-between", gap: "12px" }, children: [
-        jsx("strong", { children: title }),
-        disabled ? jsx(Badge, { children: "Not implemented yet" }) : null,
-      ] }),
-      jsx("p", { style: textStyle("13px", "var(--ui-text-secondary)"), children: description }),
-      children,
-    ],
-  });
-}
 
 function Section({ title, children }) {
   return jsx("section", { style: { marginTop: "24px" }, children: [
@@ -452,7 +433,7 @@ function Microsoft365Page({ ctx }) {
     if (!loaded || configurationHydrated || !configuration.data || !capabilities.data) return;
     setDraft((current) => ({
       ...current,
-      mode: configuration.data.authentication_mode,
+
       selected: selectedOperationsFromConfiguration(configuration.data.capabilities, capabilities.data.operations),
     }));
     setConfigurationHydrated(true);
@@ -482,7 +463,7 @@ function Microsoft365Page({ ctx }) {
   const configuredMode = configuration.data && configuration.data.authentication_mode;
   const capabilityMode = capabilities.data && capabilities.data.authentication_mode;
   const preflightData = preflight.data;
-  const progressionState = { mode: draft.mode, capabilities, configuration, preflight };
+  const progressionState = { capabilities, configuration, preflight };
   const canAdvance = canAdvanceFromStep(draft.step, progressionState);
   const onReview = draft.step === STEPS.length - 1;
   const onAuthorisation = draft.step === 3;
@@ -540,9 +521,14 @@ function Microsoft365Page({ ctx }) {
       jsx(QueryMessage, { query: configuration, loading: "Loading configuration…", error: "Could not load configuration." }),
       configuredMode ? jsx(Badge, { children: `Configured mode: ${configuredMode}` }) : null,
     ] }) }) : null,
-    draft.step === 1 ? jsx(Section, { title: "Access mode", children: [
-      jsx(Card, { title: "Managed application (Application)", description: "The application acts according to configuration managed by your tenant.", selected: draft.mode === "application", onClick: () => update({ mode: "application" }), children: jsx("span", { style: textStyle("12px", "var(--ui-text-tertiary)"), children: "Available for local review" }) }),
-      jsx(Card, { title: "Microsoft account (Delegated)", description: "Hermes would act on behalf of the signed-in person, respecting their own access.", disabled: true, selected: false, children: jsx("span", { style: textStyle("12px", "var(--ui-text-tertiary)"), children: "Unavailable in this initial version" }) }),
+    draft.step === 1 ? jsx(Section, { title: "Entra conf", children: [
+      jsx("p", { children: "Use application permissions only. No user sign-in is required." }),
+      jsx("ol", { children: [
+        jsx("li", { children: "In Microsoft Entra, go to App registrations and open or create the app for this plugin." }),
+        jsx("li", { children: "Go to API permissions → Add a permission → Microsoft Graph → Application permissions. Add only the permissions listed for the capabilities you enabled in Features." }),
+        jsx("li", { children: "Select Grant admin consent for your tenant and confirm that the required permissions show as granted." }),
+        jsx("li", { children: "Enter the app details in Identity, then verify the grants in Authorisation Check." }),
+      ] }),
     ] }) : null,
     draft.step === 2 ? jsx(Section, { title: "Identity", children: jsx(IdentityForm, { configuration, refreshPreflight: preflight.refetch }, identityScope()) }) : null,
     draft.step === 0 ? jsx(Section, { title: "Available capabilities", children: [
