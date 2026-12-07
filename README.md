@@ -188,3 +188,37 @@ See [CONTRIBUTING.md](CONTRIBUTING.md). Release evidence and the catalog hand-of
 ## License
 
 MIT
+
+### Desktop directory grant diagnostic
+
+`POST /graph-access` accepts only a registry operation key (`{"operation": "outlook.send"}`).
+It checks directory metadata for supported Application operations, including writes and
+operations not locally enabled. It never dispatches a workload operation, checks a target,
+changes capability flags, or bypasses runtime approvals. Local preflight remains offline.
+
+The diagnostic uses the existing Application credential and its Graph `.default` scope.
+Reading service principals and their app-role assignments requires admin-consented
+`Application.Read.All`; `Directory.Read.All` also supplies directory read rights. These are
+diagnostic rights, separate from the workload permissions named in the registry. See
+[Microsoft's app-role assignment read permissions](https://learn.microsoft.com/en-us/graph/api/serviceprincipal-list-approleassignments?view=graph-rest-1.0).
+No scopes or permissions are added by the diagnostic.
+
+Microsoft Graph is resolved by app ID `00000003-0000-0000-c000-000000000000`.
+Assignments are filtered and checked against its tenant resource object ID and the
+configured application's service principal. Only enabled Application app roles map to
+registry permission values; all declared names must match, without inferring broader or
+alternative permissions. Each collection is bounded to 10 pages and 1,000 items. Continuations
+must retain the exact collection path, Graph origin, filter, selection and page size; only
+pagination cursors may be added. Incomplete or refused continuations remain unknown.
+
+Desktop reports **Grant found**, **Grant missing**, or **Grant unknown**. Missing means a
+complete directory lookup did not find all mapped named grants; it does not prove inability
+to act. Unknown includes insufficient diagnostic rights, authentication failures, invalid
+identities, unmapped permissions and incomplete evidence. No identities, directory payloads
+or exception details are returned. Named grants do not establish effective authorization,
+access to a particular target, or the absence of alternative grants. **Writes are not tested.**
+
+Delegated diagnostics return unavailable (shown as Grant unknown). Existing delegated
+credentials derive scopes from locally selected workloads and may initiate device-code
+sign-in. This diagnostic does not expand those scopes or use the configured mailbox as the
+signed-in identity. It does not inspect tokens or evaluate delegated consent grants.

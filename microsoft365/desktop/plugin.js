@@ -296,24 +296,22 @@ function CapabilitySelection({ item, mode, selected, onToggle }) {
   });
 }
 
-const GRAPH_CHECKS = ["sharepoint.list_sites", "teams.list_teams", "todo.list_task_lists"];
 const GRAPH_CHECK_STATUS = {
-  passed: "Read passed for this operation and target.",
-  permission_denied: "Microsoft Graph denied this read.",
-  authentication_required: "Could not authenticate to Microsoft Graph.",
-  unavailable: "This check is not available with the saved settings.",
-  failed: "Could not verify this read. No access was confirmed.",
+  grant_found: "Grant found for all named registry permissions. Effective access is not verified.",
+  grant_missing: "Grant missing for one or more named registry permissions. This does not prove inability to act.",
+  grant_unknown: "Grant unknown: directory evidence was denied, invalid, unavailable, or incomplete.",
+  unavailable: "Grant unknown: this diagnostic is unavailable for this mode or operation. Delegated credentials cannot safely request diagnostic scopes here.",
 };
 
-function LocalGraphChecks({ ctx, preflight, hasConfiguredUser }) {
+function LocalGraphChecks({ ctx, preflight, capabilities }) {
   const [picked, setPicked] = useState("");
   const [message, setMessage] = useState("");
   const [running, setRunning] = useState(false);
-  const operations = isRecord(preflight.operation_status) ? preflight.operation_status : {};
+  const operations = Array.isArray(capabilities?.operations)
+    ? Object.fromEntries(capabilities.operations.map((row) => [row.key || `${row.service}.${row.operation}`, { ...row, executable: row.status?.executable === true }]))
+    : (isRecord(preflight.operation_status) ? preflight.operation_status : {});
   const keys = Object.keys(operations).sort();
-  const eligible = GRAPH_CHECKS.filter((key) => preflight.authentication_mode === "application"
-    && operations[key]?.executable === true && operations[key]?.write === false
-    && (key === "sharepoint.list_sites" || hasConfiguredUser));
+  const eligible = keys.filter((key) => operations[key]?.executable === true);
   const selected = eligible.includes(picked) ? picked : eligible[0];
 
   const test = async () => {
@@ -339,22 +337,22 @@ function LocalGraphChecks({ ctx, preflight, hasConfiguredUser }) {
 
   return jsx("div", { children: [
     jsx("details", { open: true, children: [
-      jsx("summary", { children: "Graph permissions for saved operations" }),
+      jsx("summary", { children: "Graph permissions for supported operations" }),
       jsx("p", { children: "These are the plugin’s declared permissions for the configured access mode, not a record of grants in Entra." }),
       keys.length ? jsx("ul", { style: { maxHeight: "14rem", overflowY: "auto" }, children: keys.map((key) => {
         const row = operations[key];
         const permissions = Array.isArray(row?.permissions) ? row.permissions.map((item) => safeText(item, "")).filter(Boolean) : [];
         return jsx("li", { children: `${safeText(key)}${row?.write ? " (write)" : ""}: ${permissions.join(", ") || "No Graph permission declared"}` }, key);
-      }) }) : jsx("p", { children: "No saved operations to list." }),
+      }) }) : jsx("p", { children: "No supported operations to list." }),
     ] }),
-    jsx("h3", { children: "Microsoft Graph access test" }),
-    jsx("p", { children: "Runs one supported, enabled read in Application mode. It returns a status only and does not verify writes or other operations." }),
-    eligible.length ? jsx("label", { children: ["Read to test ", jsx("select", {
+    jsx("h3", { children: "Microsoft Graph directory grants" }),
+    jsx("p", { children: "Checks named directory grants for supported operations, including disabled operations. Writes are not tested. No target access or effective authorization is verified; alternative grants are not evaluated." }),
+    eligible.length ? jsx("label", { children: ["Operation to check ", jsx("select", {
       value: selected, disabled: running,
       onChange: (event) => { setPicked(event.target.value); setMessage(""); },
       children: eligible.map((key) => jsx("option", { value: key, children: key }, key)),
-    })] }) : jsx("p", { children: "No supported read check is available with the saved settings." }),
-    jsx(Button, { onClick: test, disabled: running || !selected || !preflight.locally_ready, children: running ? "Testing…" : "Test Microsoft Graph access" }),
+    })] }) : jsx("p", { children: "No supported operation is available to check." }),
+    jsx(Button, { onClick: test, disabled: running || !selected, children: running ? "Checking…" : "Check directory grants" }),
     message ? jsx("p", { role: "status", children: message }) : null,
   ] });
 }
@@ -519,7 +517,7 @@ function Microsoft365Page({ ctx }) {
         jsx("p", { style: textStyle("13px", "var(--ui-text-secondary)"), children: preflightData.locally_ready ? "Ready for local review." : "Local review is blocked until the dashboard-reported requirements are resolved." }),
         jsx(Badge, { children: `Remote status reported by the dashboard (not verified here): ${preflightData.remote_verification}` }),
         jsx(PreflightDetails, { data: preflightData }),
-        jsx(LocalGraphChecks, { ctx, preflight: preflightData, hasConfiguredUser: configuration.data?.user_id_configured === true }),
+        jsx(LocalGraphChecks, { ctx, preflight: preflightData, capabilities: capabilities.data }),
       ] }) : null,
     ] }) }) : null,
     onReview ? jsx(Section, { title: "Review", children: [

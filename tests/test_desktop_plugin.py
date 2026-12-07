@@ -188,8 +188,13 @@ const calls = [];
 const probe = () => {
   cursor = 0;
   return nodes(LocalGraphChecks({
-    ctx: {rest: async (...args) => { calls.push(args); return {operation: 'sharepoint.list_sites', status: 'passed'}; }},
-    preflight: {locally_ready: true, authentication_mode: 'application', operation_status: {
+    ctx: {rest: async (...args) => { calls.push(args); return {operation: 'outlook.send', status: 'grant_found'}; }},
+    capabilities: {operations: [
+      {key: 'outlook.send', write: true, permissions: ['Mail.Send'], status: {executable: true}},
+      {key: 'sharepoint.list_sites', write: false, permissions: ['Sites.Read.All'], status: {executable: true}},
+      {key: 'teams.send_messages', write: true, status: {executable: false}},
+    ]},
+    preflight: {locally_ready: false, authentication_mode: 'application', operation_status: {
       'sharepoint.list_sites': {executable: true, write: false, permissions: ['Sites.Read.All']},
       'outlook.send': {executable: true, write: true, permissions: ['Mail.Send']},
     }},
@@ -198,11 +203,16 @@ const probe = () => {
 };
 const graphPanel = probe();
 assert(graphPanel.some(node => node.children === 'outlook.send (write): Mail.Send'));
-assert(!graphPanel.some(node => node.type === 'option' && node.value === 'outlook.send'));
+assert(graphPanel.some(node => node.type === 'option' && node.value === 'outlook.send'));
+assert(graphPanel.some(node => String(node.children).includes('Writes are not tested')));
+assert(!graphPanel.find(node => node.type === 'option' && node.value === 'teams.send_messages'));
+assert.equal(graphPanel.find(node => node.children === 'Check directory grants').disabled, false);
+assert(GRAPH_CHECK_STATUS.grant_missing.includes('does not prove inability'));
+assert(GRAPH_CHECK_STATUS.grant_unknown.includes('incomplete'));
 assert.deepEqual(calls, []);
-graphPanel.find(node => node.children === 'Test Microsoft Graph access').onClick().then(() => {
-  assert.deepEqual(calls, [['/graph-access', {method: 'POST', body: {operation: 'sharepoint.list_sites'}, timeoutMs: 60000}]]);
-  assert(probe().some(node => node.role === 'status' && node.children.includes('Read passed')));
+graphPanel.find(node => node.children === 'Check directory grants').onClick().then(() => {
+  assert.deepEqual(calls, [['/graph-access', {method: 'POST', body: {operation: 'outlook.send'}, timeoutMs: 60000}]]);
+  assert(probe().some(node => node.role === 'status' && node.children.includes('Grant found')));
 }).catch(error => { console.error(error); process.exitCode = 1; });
 """
     result = subprocess.run(["node", "-"], input=script, capture_output=True, text=True, check=False)
@@ -258,7 +268,7 @@ def test_preflight_renders_bounded_local_diagnostic_details_and_ready_state():
 
 def test_preflight_details_do_not_leak_identifiers_exceptions_or_claim_remote_access():
     source = PLUGIN.read_text(encoding="utf-8")
-    details = source[source.index("function sanitizePreflightItems"):source.index("const GRAPH_CHECKS")]
+    details = source[source.index("function sanitizePreflightItems"):source.index("const GRAPH_CHECK_STATUS")]
     for forbidden in (
         "tenant_id", "client_id", "user_id", "access_token", "client_secret",
         "exception", "stack", "OAuth", "Graph", "tenant access",
@@ -293,7 +303,7 @@ def test_capability_catalog_renders_bounded_accessible_local_selection():
 
 def test_capability_selection_never_persists_raw_identifiers_and_labels_writes():
     source = PLUGIN.read_text(encoding="utf-8")
-    helper = source[source.index("function stableOperationId"):source.index("const GRAPH_CHECKS")]
+    helper = source[source.index("function stableOperationId"):source.index("const GRAPH_CHECK_STATUS")]
     for forbidden in ("tenant_id", "client_id", "user_id", "access_token", "client_secret", "OAuth", "Graph"):
         assert forbidden.lower() not in helper.lower()
     assert "row.write" in helper

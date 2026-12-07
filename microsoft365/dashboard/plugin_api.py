@@ -10,7 +10,6 @@ from dataclasses import asdict
 from importlib import import_module
 from importlib.machinery import ModuleSpec
 from importlib.util import module_from_spec
-import json
 from pathlib import Path
 import sys
 from typing import Any
@@ -170,43 +169,12 @@ def _save_capabilities(raw_capabilities: Any) -> dict[str, dict[str, bool]]:
     return capabilities
 
 
-# Fixed, bounded collection reads. No client-supplied Graph arguments or targets.
-_GRAPH_CHECKS = {
-    "sharepoint.list_sites": False,
-    "teams.list_teams": True,
-    "todo.list_task_lists": True,
-}
-
-
 def _check_graph_access(settings: Settings | None, key: str) -> str:
-    if settings is None or settings.authentication_mode != "application":
-        return "unavailable"
-    service, operation = key.split(".", 1)
-    definition = OPERATION_REGISTRY.get(key)
-    if (definition is None or definition.write or operation not in settings.selected(service)
-            or not operation_status(settings.authentication_mode, service, operation).executable):
-        return "unavailable"
-    args = {"action": operation}
-    if key != "teams.list_teams":  # joinedTeams does not accept a top argument.
-        args["top"] = 1
-    if _GRAPH_CHECKS[key]:
-        if not settings.user_id.strip():
-            return "unavailable"
-        args["user_id"] = settings.user_id.strip()
     try:
-        dispatch = import_module(f"{_package}.registration")
-        if dispatch.check_operation_arguments(settings, service=service, arguments=args) is not None:
-            return "unavailable"
-        result = json.loads(dispatch.service_tool_handler(service, args, settings=settings))
-        if (result.get("operation") == key and result.get("status") == "succeeded"
-                and result.get("continuation", {}).get("pages_fetched", 0) > 0):
-            return "passed"
-        if result.get("error") in {"permission_denied", "authentication_required"}:
-            return result["error"]
+        diagnostic = import_module(f"{_package}.directory_grants")
+        return diagnostic.check_grants(settings, key)
     except Exception:
-        # Never pass Graph content, exception details, or identity data to Desktop.
-        return "failed"
-    return "failed"
+        return "grant_unknown"
 
 
 router = APIRouter() if APIRouter is not None else None
@@ -277,7 +245,7 @@ if router is not None:
         if not isinstance(body, dict) or set(body) != {"operation"}:
             return _error(400, "invalid Graph access check")
         key = body["operation"]
-        if not isinstance(key, str) or key not in _GRAPH_CHECKS:
+        if not isinstance(key, str) or key not in OPERATION_REGISTRY:
             return _error(400, "unsupported Graph access check")
         settings, _ = _settings_from_config()
         return {"operation": key, "status": await run_in_threadpool(_check_graph_access, settings, key)}

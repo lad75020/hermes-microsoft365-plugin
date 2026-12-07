@@ -16,41 +16,18 @@ def client(monkeypatch):
     return TestClient(plugin_api.create_app())
 
 
-@pytest.mark.parametrize("key, expected", [
-    ("sharepoint.list_sites", {"action": "list_sites", "top": 1}),
-    ("teams.list_teams", {"action": "list_teams", "user_id": "bound-user"}),
-    ("todo.list_task_lists", {"action": "list_task_lists", "user_id": "bound-user", "top": 1}),
-])
-def test_graph_access_uses_only_saved_scope_and_returns_only_status(monkeypatch, key, expected):
-    service, operation = key.split(".")
-    settings = plugin_api.Settings(user_id="bound-user", capabilities={service: {operation: True}})
+@pytest.mark.parametrize("key", ["sharepoint.list_sites", "outlook.send"])
+def test_graph_access_checks_disabled_reads_and_writes_without_dispatch(client, monkeypatch, key):
+    settings = plugin_api.Settings(tenant_id="tenant", client_id="client")
     monkeypatch.setattr(plugin_api, "_settings_from_config", lambda: (settings, []))
-    monkeypatch.setattr(plugin_api, "save_config", lambda *a: pytest.fail("must not save"))
+    monkeypatch.setattr(registration, "service_tool_handler", lambda *a, **k: pytest.fail("workload dispatch"))
+    from microsoft365 import directory_grants
     calls = []
-
-    def dispatch(service, args, *, settings):
-        calls.append((service, args, settings))
-        return json.dumps({"operation": key, "status": "succeeded", "result": ["private"],
-                           "continuation": {"pages_fetched": 1}})
-
-    monkeypatch.setattr(registration, "service_tool_handler", dispatch)
-    client = TestClient(plugin_api.create_app())
-    assert client.get("/graph-access").status_code == 405
-    assert client.post("/graph-access", json={"operation": "outlook.send"}).status_code == 400
+    monkeypatch.setattr(directory_grants, "check_grants", lambda settings, key: calls.append(key) or "grant_found")
+    assert client.post("/graph-access", json={"operation": key}).json() == {"operation": key, "status": "grant_found"}
+    assert calls == [key]
     assert client.post("/graph-access", json={"operation": key, "user_id": "other"}).status_code == 400
-    assert calls == []
-    assert client.post("/graph-access", json={"operation": key}).json() == {"operation": key, "status": "passed"}
-    assert calls == [(service, expected, settings)]
-
-
-def test_graph_access_does_not_dispatch_disabled_or_delegated_checks(client, monkeypatch):
-    monkeypatch.setattr(registration, "service_tool_handler", lambda *a, **k: pytest.fail("must not dispatch"))
-    key = "sharepoint.list_sites"
-    for settings in (plugin_api.Settings(), plugin_api.Settings(
-        authentication_mode="delegated", capabilities={"sharepoint": {"list_sites": True}},
-    )):
-        monkeypatch.setattr(plugin_api, "_settings_from_config", lambda: (settings, []))
-        assert client.post("/graph-access", json={"operation": key}).json()["status"] == "unavailable"
+    assert client.post("/graph-access", json={"operation": "unknown"}).status_code == 400
 
 
 def test_configuration_is_sanitized(client):
