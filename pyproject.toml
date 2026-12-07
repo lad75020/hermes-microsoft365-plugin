@@ -13,7 +13,7 @@ license-files = ["LICENSE"]
 authors = [{name = "Fabio Motta"}]
 dependencies = [
   "msgraph-sdk==1.64.0",
-  "msgraph-core==1.5.1",
+  "msgraph-core==1.5.2",
   "azure-identity==1.26.0",
   "httpx==0.28.1",
   "microsoft-kiota-abstractions==1.14.2",
