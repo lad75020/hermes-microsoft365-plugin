@@ -24,6 +24,7 @@ DELEGATED_CACHE_NAME = "hermes-microsoft365"
 
 
 def _graph_sdk_client(settings: Settings, credentials, scopes):
+    import httpx
     from msgraph import GraphServiceClient
 
     from kiota_abstractions.api_error import APIError
@@ -39,9 +40,15 @@ def _graph_sdk_client(settings: Settings, credentials, scopes):
     retry_key, redirect_key = RetryHandlerOption.get_key(), RedirectHandlerOption.get_key()
     no_retry = RetryHandlerOption(max_retries=0, should_retry=False)
     no_redirect = RedirectHandlerOption(should_redirect=False)
-    http_client = GraphClientFactory.create_with_default_middleware(options={
-        **graph_options, retry_key: no_retry, redirect_key: no_redirect,
-    })
+    # Synchronous handlers execute successive SDK requests on separate event
+    # loops. A pooled connection from the previous loop is no longer usable.
+    http_client = GraphClientFactory.create_with_default_middleware(
+        client=httpx.AsyncClient(
+            base_url="https://graph.microsoft.com/v1.0",
+            limits=httpx.Limits(max_keepalive_connections=0),
+        ),
+        options={**graph_options, retry_key: no_retry, redirect_key: no_redirect},
+    )
     http_client.follow_redirects = False
 
     class HermesGraphAdapter(GraphRequestAdapter):

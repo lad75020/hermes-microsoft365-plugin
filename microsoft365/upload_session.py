@@ -13,7 +13,7 @@ uploads need the other half of the story:
 
 Contract (verified against the generated SDK and the Microsoft Graph driveItem docs)
 ------------------------------------------------------------------------------------
-1. ``POST /drives/{drive-id}/items/{address}:/createUploadSession`` with a real
+1. ``POST`` to the drive item's ``createUploadSession`` endpoint with a real
    ``CreateUploadSessionPostRequestBody`` carrying the ``@microsoft.graph.conflictBehavior``
    value. The target ``DriveItem`` name is sent only when the caller addressed the file **by
    path**: an upload addressed by an opaque ``item_id`` is an *update of an existing item*, and
@@ -50,6 +50,7 @@ from functools import partial
 import json
 import re
 from typing import Any, Callable, Mapping
+from urllib.parse import quote
 
 import httpx
 
@@ -69,6 +70,7 @@ from .files import (
     preauthenticated_response,
     upload_file as simple_upload_file,
     upload_commit_fields,
+    validate_drive_item_id,
     validate_content_type,
     validate_drive_id,
 )
@@ -252,28 +254,37 @@ def build_session_body(name: str | None, conflict_behavior: str):
     )
     from msgraph.generated.models.drive_item import DriveItem
 
-    item = DriveItem(additional_data={"@microsoft.graph.conflictBehavior": conflict_behavior})
+    # Graph expects uploadable properties here, not a typed driveItem resource.
+    item = DriveItem(odata_type=None, additional_data={"@microsoft.graph.conflictBehavior": conflict_behavior})
     if name is not None:
         item.name = name
     return CreateUploadSessionPostRequestBody(item=item)
 
 
-def build_session_request(
-    client: Any,
-    *,
-    drive_id: str,
-    drive_item_id: str,
-    name: str | None,
-    conflict_behavior: str,
-) -> Any:
-    """Build the ``createUploadSession`` POST with a real generated request body."""
-    builder = (
-        client.drives.by_drive_id(drive_id).items.by_drive_item_id(drive_item_id).create_upload_session
-    )
-    return builder.to_post_request_information(
-        build_session_body(name, conflict_behavior),
-        RequestConfiguration(headers=HeadersCollection()),
-    )
+def _session_builder(client: Any, drive_id: str, address: str, execute: Callable[..., Any]) -> Any:
+    drive_id = validate_drive_id(drive_id)
+    if drive_id in {".", ".."}:
+        raise UploadSessionError("validation_error", status=INVALID_UPLOAD_URL)
+    drive = client.drives.by_drive_id(drive_id)
+    address = drive_item_address(drive_item_id=address)
+    builder = drive.items.by_drive_item_id(address).create_upload_session
+    if not address.endswith(":"):
+        return builder
+
+    # Kiota treats its item-id slot as one segment. Graph's upload-session route
+    # needs literal path separators; escape only the IDs and filename components.
+    anchor, _, path = address[:-1].partition(":/")
+    item = "root" if anchor == "root" else f"items/{quote(anchor, safe='')}"
+    adapter = client.request_adapter
+    base = f"{adapter.base_url.rstrip('/')}/drives/{quote(drive_id, safe='')}"
+    folder, _, filename = path.rpartition("/")
+    if folder:
+        parent = drive.items.by_drive_item_id(anchor).with_url(f"{base}/{item}:/{quote(folder, safe='/')}:")
+    else:
+        parent = drive.root if anchor == "root" else drive.items.by_drive_item_id(anchor)
+    metadata = execute(parent, method="GET", adapter=adapter)
+    parent_id = validate_drive_item_id(getattr(metadata, "id", None))
+    return builder.with_url(f"{base}/items/{quote(parent_id, safe='')}:/{quote(filename, safe='')}:/createUploadSession")
 
 
 def create_upload_session(
@@ -294,19 +305,9 @@ def create_upload_session(
     """
     from msgraph.generated.models.upload_session import UploadSession
 
-    request = build_session_request(
-        client,
-        drive_id=drive_id,
-        drive_item_id=drive_item_id,
-        name=name,
-        conflict_behavior=conflict_behavior,
-    )
-    if not str(getattr(request, "url", "")).endswith("/createUploadSession"):
-        raise UploadSessionError("configuration_error", status=INVALID_UPLOAD_URL)
-
     adapter = getattr(client, "request_adapter", None)
     session = execute(
-        client.drives.by_drive_id(drive_id).items.by_drive_item_id(drive_item_id).create_upload_session,
+        _session_builder(client, drive_id, drive_item_id, execute),
         method="POST",
         configuration=RequestConfiguration(headers=HeadersCollection()),
         body=build_session_body(name, conflict_behavior),

@@ -7,18 +7,19 @@ production ``httpx`` seam is proven not to attach any tenant credential.
 from __future__ import annotations
 
 import base64
+import json
+from typing import Any, cast
 
 import pytest
 from msgraph import GraphServiceClient
+from msgraph.generated.models.drive_item import DriveItem
 from msgraph.generated.models.upload_session import UploadSession
 
 from microsoft365 import upload_session
 from microsoft365.errors import CATEGORIES, GraphError
 
-#: The addressing literal the SDK accepts; the generated builder percent-encodes it whole.
 ADDRESS = "root:/reports/q3.txt:"
-#: ...and how it appears in a built URL, exactly as for the already-verified ``/content`` rows.
-ENCODED_ADDRESS_PATH = "/drives/drive-1/items/root%3A%2Freports%2Fq3.txt%3A"
+SESSION_ITEM_PATH = "/drives/drive-1/items/parent:/q3.txt:"
 DRIVE = "drive-1"
 SENTINEL = "upload-url-secret-sentinel"  # pragma: allowlist secret
 SESSION_URL = "https://tenant.sharepoint.com/session"
@@ -65,7 +66,10 @@ def _session_client(session) -> GraphServiceClient:
     from tests.test_handlers_files import HandlerGraphAdapter
 
     adapter = HandlerGraphAdapter(
-        {("POST", f"{ENCODED_ADDRESS_PATH}/createUploadSession"): session}
+        {
+            ("GET", "/drives/drive-1/root:/reports:"): DriveItem(id="parent"),
+            ("POST", f"{SESSION_ITEM_PATH}/createUploadSession"): session,
+        }
     )
     return GraphServiceClient(request_adapter=adapter)
 
@@ -158,7 +162,32 @@ def test_create_upload_session_posts_to_the_generated_builder_and_returns_the_ur
     assert ranges == ["0-"]
     request = client.request_adapter.requests[-1]
     assert request.http_method.value == "POST"
-    assert request.url.endswith(f"{ENCODED_ADDRESS_PATH}/createUploadSession")
+    assert request.url.endswith(f"{SESSION_ITEM_PATH}/createUploadSession")
+    assert json.loads(request.content) == {"item": {"name": "q3.txt", "@microsoft.graph.conflictBehavior": "rename"}}
+
+
+@pytest.mark.parametrize(("address", "name", "lookup", "post_path"), [
+    ("root:/é #%.txt:", "é #%.txt", "/drives/drive-1/root", "/drives/drive-1/items/parent:/%C3%A9%20%23%25.txt:"),
+    ("folder!a:/more files/b.txt:", "b.txt", "/drives/drive-1/items/folder%21a:/more%20files:", "/drives/drive-1/items/parent:/b.txt:"),
+    ("file-id", None, None, "/drives/drive-1/items/file-id"),
+])
+def test_upload_session_encodes_components_and_preserves_opaque_item_updates(address, name, lookup, post_path):
+    from tests.test_handlers_files import HandlerGraphAdapter
+
+    post_path += "/createUploadSession"
+    responses = {("POST", post_path): _session_response()}
+    if lookup:
+        responses[("GET", lookup)] = DriveItem(id="parent")
+    adapter = HandlerGraphAdapter(responses)
+    client = GraphServiceClient(request_adapter=cast(Any, adapter))
+    upload_session.create_upload_session(client, drive_id=DRIVE, drive_item_id=address, name=name, conflict_behavior="fail")
+    assert [r.http_method.value for r in adapter.requests] == (["GET", "POST"] if lookup else ["POST"])
+    request = adapter.requests[-1]
+    assert request.url.endswith(post_path)
+    expected = {"@microsoft.graph.conflictBehavior": "fail"}
+    if name is not None:
+        expected["name"] = name
+    assert json.loads(request.content) == {"item": expected}
 
 
 def test_create_upload_session_refuses_a_non_upload_session_response():
@@ -442,7 +471,7 @@ def test_upload_file_session_creates_sends_and_reports_the_committed_item():
     assert result["web_url"] == "https://contoso.invalid/q3.txt"
     assert b"".join(call["bytes"] for call in recorder.calls) == payload
     assert client.request_adapter.requests[-1].url.endswith(
-        f"{ENCODED_ADDRESS_PATH}/createUploadSession"
+        f"{SESSION_ITEM_PATH}/createUploadSession"
     )
 
 

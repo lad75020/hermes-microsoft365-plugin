@@ -279,12 +279,16 @@ def test_production_download_caps_each_blocking_socket_read(monkeypatch):
 ])
 def test_upload_reconciliation_pins_commit_identity_and_version(monkeypatch, behavior, commit, readback, expected, reads):
     from microsoft365.handlers import files
-    from tests.test_handlers_files import DRIVE, ITEM_ENCODED_PATH, SHAREPOINT_UPLOAD, HandlerGraphAdapter, run
+    from tests.test_handlers_files import (
+        DRIVE, ITEM_ENCODED_PATH, SESSION_PARENT_LOOKUP, SESSION_POST_PATH, SHAREPOINT_UPLOAD,
+        HandlerGraphAdapter, run,
+    )
 
     committed = DriveItem(name="b.txt", size=1, **commit)
     observed = DriveItem(name="b.txt", size=1, **readback)
     adapter = HandlerGraphAdapter({
-        ("POST", f"{ITEM_ENCODED_PATH}/createUploadSession"): UploadSession(upload_url=URL),
+        ("GET", SESSION_PARENT_LOOKUP): DriveItem(id="parent"),
+        ("POST", SESSION_POST_PATH): UploadSession(upload_url=URL),
         ("PUT", f"{ITEM_ENCODED_PATH}/content"): committed,
         ("GET", ITEM_ENCODED_PATH): observed,
         ("GET", f"/drives/{DRIVE}/items/new"): observed,
@@ -295,7 +299,7 @@ def test_upload_reconciliation_pins_commit_identity_and_version(monkeypatch, beh
         "content_base64": "eA==", "conflict_behavior": behavior,
     }, adapter)
     assert result["reconciliation"]["status"] == expected
-    assert len(adapter.requests) == 1 + reads
+    assert len(adapter.requests) == 1 + (behavior == "rename") + reads
     if reads:
         assert adapter.requests[-1].url.endswith("/items/new")
     if expected == "confirmed":

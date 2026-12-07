@@ -413,7 +413,7 @@ def test_real_kiota_middleware_does_not_replay_sharepoint_delete(monkeypatch, st
     factory = GraphClientFactory.create_with_default_middleware
     monkeypatch.setattr(
         GraphClientFactory, "create_with_default_middleware",
-        staticmethod(lambda **kwargs: factory(client=http_client, **kwargs)),
+        staticmethod(lambda *, client, **kwargs: factory(client=http_client, **kwargs)),
     )
     client = _graph_sdk_client(settings, OfflineCredential(), ["https://graph.microsoft.com/.default"])
     try:

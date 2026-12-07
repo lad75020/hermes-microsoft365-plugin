@@ -91,6 +91,8 @@ SITE = "site"
 ITEM = "item"
 ITEM_ADDRESS = "root:/a/b.txt:"
 ITEM_ENCODED_PATH = "/drives/drive/items/root%3A%2Fa%2Fb.txt%3A"
+SESSION_PARENT_LOOKUP = "/drives/drive/root:/a:"
+SESSION_POST_PATH = "/drives/drive/items/parent:/b.txt:/createUploadSession"
 SESSION_URL = "https://tenant.sharepoint.com/session"
 MIME = "application/pdf"
 
@@ -595,7 +597,8 @@ def test_the_deprecated_overwrite_alias_still_selects_the_same_behavior():
 
     session_adapter = HandlerGraphAdapter(
         {
-            ("POST", f"{ITEM_ENCODED_PATH}/createUploadSession"): UploadSession(
+            ("GET", SESSION_PARENT_LOOKUP): DriveItem(id="parent"),
+            ("POST", SESSION_POST_PATH): UploadSession(
                 upload_url=SESSION_URL, expiration_date_time=None, next_expected_ranges=["0-"]
             ),
             # The confirmation reads the item at the identity the session committed, which is the
@@ -626,7 +629,7 @@ def test_the_deprecated_overwrite_alias_still_selects_the_same_behavior():
     assert session_result["result"]["conflict_behavior"] == "fail"
     assert session_result["result"]["transfer"] == "session"
     assert session_result["reconciliation"]["status"] == "unverified"
-    assert [request.http_method.value for request in session_adapter.requests] == ["POST"]
+    assert [request.http_method.value for request in session_adapter.requests] == ["GET", "POST"]
 
 
 def test_stating_both_conflict_forms_is_refused_rather_than_one_silently_winning():
@@ -755,7 +758,8 @@ def test_a_rename_conflict_policy_is_confirmed_against_the_item_the_session_comm
     session = UploadSession(upload_url=SESSION_URL, expiration_date_time=None, next_expected_ranges=["0-"])
     rename_adapter = HandlerGraphAdapter(
         {
-            ("POST", f"{ITEM_ENCODED_PATH}/createUploadSession"): session,
+            ("GET", SESSION_PARENT_LOOKUP): DriveItem(id="parent"),
+            ("POST", SESSION_POST_PATH): session,
             ("GET", "/drives/drive/items/item"): DriveItem(id=ITEM, size=len(payload), name="b (2).txt", e_tag='"committed,1"'),
         }
     )
@@ -793,8 +797,8 @@ def test_a_rename_conflict_policy_is_confirmed_against_the_item_the_session_comm
     assert reconciliation["observed"]["size"] == len(payload)
     assert "name" not in reconciliation["expected"]
     # The read-back went to the committed item, never to the stale requested path.
-    assert [request.http_method.value for request in rename_adapter.requests] == ["POST", "GET"]
-    assert rename_adapter.requests[1].url.endswith("/drives/drive/items/item")
+    assert [request.http_method.value for request in rename_adapter.requests] == ["GET", "POST", "GET"]
+    assert rename_adapter.requests[-1].url.endswith("/drives/drive/items/item")
 
 
 def test_a_size_that_contradicts_the_write_is_reported_as_a_mismatch_not_a_retry():
@@ -839,7 +843,7 @@ def test_upload_above_the_simple_bound_is_routed_through_an_upload_session():
     payload = b"x" * (SIMPLE_TRANSFER_LIMIT_BYTES + 4096)
     session = UploadSession(upload_url=SESSION_URL, expiration_date_time=None, next_expected_ranges=["0-"])
     adapter = HandlerGraphAdapter(
-        {("POST", f"{ITEM_ENCODED_PATH}/createUploadSession"): session}
+        {("GET", SESSION_PARENT_LOOKUP): DriveItem(id="parent"), ("POST", SESSION_POST_PATH): session}
     )
     fragments: list[tuple[int, int]] = []
 
@@ -869,7 +873,8 @@ def test_upload_above_the_simple_bound_is_routed_through_an_upload_session():
 
     assert result["result"]["transfer"] == "session"
     assert result["result"]["size_bytes"] == len(payload)
-    assert adapter.requests[0].url.endswith(f"{ITEM_ENCODED_PATH}/createUploadSession")
+    assert adapter.requests[0].url.endswith(SESSION_PARENT_LOOKUP)
+    assert adapter.requests[1].url.endswith(SESSION_POST_PATH)
     assert fragments[0] == (0, DEFAULT_CHUNK_SIZE - 1)
     assert len(fragments) == (len(payload) + DEFAULT_CHUNK_SIZE - 1) // DEFAULT_CHUNK_SIZE
 
@@ -882,7 +887,7 @@ def test_upload_conflict_behavior_fail_is_honored_through_the_session():
     payload = b"conflict"
     session = UploadSession(upload_url=SESSION_URL, expiration_date_time=None, next_expected_ranges=["0-"])
     adapter = HandlerGraphAdapter(
-        {("POST", f"{ITEM_ENCODED_PATH}/createUploadSession"): session}
+        {("GET", SESSION_PARENT_LOOKUP): DriveItem(id="parent"), ("POST", SESSION_POST_PATH): session}
     )
     sent: dict = {}
 
@@ -912,7 +917,7 @@ def test_upload_conflict_behavior_fail_is_honored_through_the_session():
     assert result["result"]["conflict_behavior"] == "fail"
     assert result["result"]["transfer"] == "session"
     assert sent["chunk"] == payload
-    body = adapter.requests[0].content.decode("utf-8")
+    body = adapter.requests[1].content.decode("utf-8")
     assert "@microsoft.graph.conflictBehavior" in body
     assert "fail" in body
 
