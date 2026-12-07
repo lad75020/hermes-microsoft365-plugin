@@ -3,7 +3,7 @@ import { useEffect, useState } from "react";
 import { jsx } from "react/jsx-runtime";
 
 const STORAGE_KEY = "microsoft365.desktop-draft";
-const STEPS = ["Funcionalidades", "Modo de acesso", "Identidade", "Permissões", "Revisão"];
+const STEPS = ["Features", "Access mode", "Identity", "Permissions", "Review"];
 const INITIAL_DRAFT = { step: 0, mode: "application", selected: [] };
 const MAX_SELECTED_OPERATIONS = 64;
 
@@ -52,7 +52,7 @@ function useDashboardQuery(ctx, path, guard) {
     queryKey: ["microsoft365", path],
     queryFn: async () => {
       const payload = await ctx.rest(path, { method: "GET" });
-      if (!guard(payload)) throw new Error("Resposta inválida do dashboard");
+      if (!guard(payload)) throw new Error("Invalid dashboard response.");
       return payload;
     },
     retry: false,
@@ -75,14 +75,14 @@ function canAdvanceFromStep(step, { mode, capabilities, configuration, preflight
 
 function blockedStepMessage(step, { mode, capabilities, configuration, preflight }) {
   if (step === 0 && (capabilities.isLoading || capabilities.isError || !capabilities.data || capabilities.data.operations.length === 0)) {
-    return "Continue bloqueado: aguarde uma lista de capacidades válida e não vazia.";
+    return "Cannot continue: wait for a valid, non-empty capabilities list.";
   }
-  if (step === 1 && mode !== "application") return "Continue bloqueado: somente o modo Application está disponível nesta versão.";
+  if (step === 1 && mode !== "application") return "Only Application mode is available in this version.";
   if (step === 2 && (configuration.isLoading || configuration.isError || !configuration.data)) {
-    return "Continue bloqueado: a configuração precisa ser carregada antes de prosseguir.";
+    return "Cannot continue: configuration must load before proceeding.";
   }
   if (step === 3 && (preflight.isLoading || preflight.isError || !preflight.data || preflight.data.locally_ready !== true)) {
-    return "Continue bloqueado: a pré-verificação local precisa estar pronta; isto não confirma acesso remoto.";
+    return "Cannot continue: local preflight must be ready; this does not confirm remote access.";
   }
   return null;
 }
@@ -110,7 +110,7 @@ function Card({ title, description, disabled, selected, onClick, children }) {
     children: [
       jsx("div", { style: { display: "flex", justifyContent: "space-between", gap: "12px" }, children: [
         jsx("strong", { children: title }),
-        disabled ? jsx(Badge, { children: "Ainda não implementado" }) : null,
+        disabled ? jsx(Badge, { children: "Not implemented yet" }) : null,
       ] }),
       jsx("p", { style: textStyle("13px", "var(--ui-text-secondary)"), children: description }),
       children,
@@ -156,7 +156,7 @@ function boundedSelected(value) {
     .slice(0, MAX_SELECTED_OPERATIONS);
 }
 
-function safeText(value, fallback = "desconhecido") {
+function safeText(value, fallback = "unknown") {
   if (typeof value !== "string") return fallback;
   return value.replace(/[\u0000-\u001f\u007f]/g, " ").trim().slice(0, 240) || fallback;
 }
@@ -182,12 +182,12 @@ function PreflightDetails({ data }) {
   ] }) : null;
 
   return jsx("div", { style: { marginTop: "14px" }, children: [
-    jsx("strong", { children: "Requisitos locais informados pelo dashboard" }),
-    jsx("p", { style: textStyle("12px", "var(--ui-text-secondary)"), children: "Estes itens são requisitos locais/dashboard e não comprovam acesso ao tenant Microsoft." }),
+    jsx("strong", { children: "Requirements reported by the dashboard" }),
+    jsx("p", { style: textStyle("12px", "var(--ui-text-secondary)"), children: "These are local/dashboard requirements; they do not prove access to the Microsoft tenant." }),
     hasDetails ? [
-      list("Erros de configuração local", configurationErrors),
-      list("Requisitos ausentes", missing),
-    ] : jsx("p", { style: textStyle("13px", "var(--ui-text-secondary)"), children: "Nenhum requisito local pendente foi informado pelo dashboard; ambiente local pronto para revisão." }),
+      list("Local configuration errors", configurationErrors),
+      list("Missing requirements", missing),
+    ] : jsx("p", { style: textStyle("13px", "var(--ui-text-secondary)"), children: "No outstanding local requirements were reported by the dashboard; the local environment is ready for review." }),
   ] });
 }
 
@@ -197,7 +197,7 @@ function sanitizeCapabilityRow(row, mode) {
     service: safeText(row.service),
     operation: safeText(row.operation),
     permissions: row.permissions.map((permission) => safeText(permission, "")).filter(Boolean),
-    permissionLabel: row.permission_kind === "delegated_scope" ? "Escopos delegados" : "Funções de aplicativo",
+    permissionLabel: row.permission_kind === "delegated_scope" ? "Delegated scopes" : "Application roles",
     mode: mode === "delegated" ? "delegated" : "application",
     write: row.write === true,
     authStatus: safeText(status.auth_status),
@@ -209,23 +209,23 @@ function sanitizeCapabilityRow(row, mode) {
 }
 
 function capabilityStatusText(row) {
-  if (row.write && !row.executable) return "Não habilitada: escrita retida e não executável.";
-  if (row.executable) return "Executável conforme o status informado pelo dashboard; isto não confirma consentimento administrativo.";
-  return `Não executável: ${row.reason}.`;
+  if (row.write && !row.executable) return "Not enabled: the write operation is withheld and not executable.";
+  if (row.executable) return "Executable according to the status reported by the dashboard; this does not confirm admin consent.";
+  return `Not executable: ${row.reason}.`;
 }
 
 function capabilityChecklist(row) {
-  const permissions = row.permissions.length ? row.permissions.join(", ") : "nenhuma permissão listada";
+  const permissions = row.permissions.length ? row.permissions.join(", ") : "no permissions listed";
   return [
-    `Serviço: ${row.service}`,
-    `Operação: ${row.operation}`,
+    `Service: ${row.service}`,
+    `Operation: ${row.operation}`,
     `${row.permissionLabel}: ${permissions}`,
-    `Modo de autenticação: ${row.mode}`,
-    `Escrita: ${row.write ? "sim (retida; não habilitada)" : "não"}`,
-    `Executável: ${row.executable ? "sim" : "não"}`,
-    `Status de autenticação: ${row.authStatus}`,
-    `Status de implementação: ${row.implementationStatus}`,
-    `Motivo: ${row.reason}`,
+    `Authentication mode: ${row.mode}`,
+    `Write: ${row.write ? "yes (withheld; not enabled)" : "no"}`,
+    `Executable: ${row.executable ? "yes" : "no"}`,
+    `Authentication status: ${row.authStatus}`,
+    `Implementation status: ${row.implementationStatus}`,
+    `Reason: ${row.reason}`,
   ].join("\n");
 }
 
@@ -234,16 +234,16 @@ function CapabilityHelper({ item, mode }) {
   return jsx("details", {
     style: { marginTop: "10px", paddingTop: "10px", borderTop: "1px solid var(--ui-stroke-secondary)" },
     children: [
-      jsx("summary", { style: { cursor: "pointer", fontWeight: 600 }, children: "Ver permissões e checklist" }),
+      jsx("summary", { style: { cursor: "pointer", fontWeight: 600 }, children: "View permissions and checklist" }),
       jsx("div", { style: { paddingTop: "10px" }, children: [
-        jsx("p", { style: textStyle("13px"), children: `Modo configurado: ${row.mode}` }),
-        jsx("p", { style: textStyle("13px"), children: `Executável: ${row.executable ? "sim" : "não"}` }),
+        jsx("p", { style: textStyle("13px"), children: `Configured mode: ${row.mode}` }),
+        jsx("p", { style: textStyle("13px"), children: `Executable: ${row.executable ? "yes" : "no"}` }),
         jsx("p", { style: textStyle("13px"), children: capabilityStatusText(row) }),
-        jsx("p", { style: textStyle("12px", "var(--ui-text-secondary)"), children: `Status de autenticação: ${row.authStatus} · implementação: ${row.implementationStatus}` }),
-        jsx("p", { style: textStyle("13px"), children: `${row.permissionLabel}: ${row.permissions.length ? row.permissions.join(", ") : "nenhuma"}` }),
+        jsx("p", { style: textStyle("12px", "var(--ui-text-secondary)"), children: `Authentication status: ${row.authStatus} · implementation: ${row.implementationStatus}` }),
+        jsx("p", { style: textStyle("13px"), children: `${row.permissionLabel}: ${row.permissions.length ? row.permissions.join(", ") : "none"}` }),
         jsx("label", { style: { display: "block", ...textStyle("12px", "var(--ui-text-secondary)") }, children: [
-          "Checklist copiável",
-          jsx("textarea", { readOnly: true, rows: 9, value: capabilityChecklist(row), "aria-label": `Checklist de permissões para ${row.service} ${row.operation}`, style: { display: "block", width: "100%", marginTop: "6px", resize: "vertical", fontFamily: "inherit" } }),
+          "Copyable checklist",
+          jsx("textarea", { readOnly: true, rows: 9, value: capabilityChecklist(row), "aria-label": `Permission checklist for ${row.service} ${row.operation}`, style: { display: "block", width: "100%", marginTop: "6px", resize: "vertical", fontFamily: "inherit" } }),
         ] }),
       ] }),
     ],
@@ -263,8 +263,8 @@ function CapabilitySelection({ item, mode, selected, onToggle }) {
         "aria-label": `${row.service} ${row.operation}`,
       }),
       jsx("span", { children: row.write
-        ? "Operação de escrita: cada chamada exige aprovação do host."
-        : "Selecionar operação de leitura para este rascunho local" }),
+        ? "Write operation: each call requires host approval."
+        : "Select this read operation for the local draft" }),
     ],
   });
 }
@@ -313,52 +313,52 @@ function Microsoft365Page({ ctx }) {
   return jsx("main", { style: { maxWidth: "940px", padding: "32px", margin: "0 auto" }, children: [
     jsx("header", { children: [
       jsx("div", { style: { display: "flex", alignItems: "center", gap: "10px" }, children: [
-        jsx("h1", { style: { ...textStyle("26px"), margin: 0 }, children: "Conecte o Microsoft 365 ao Hermes" }),
+        jsx("h1", { style: { ...textStyle("26px"), margin: 0 }, children: "Connect Microsoft 365 to Hermes" }),
         jsx(Badge, { children: "Alpha" }),
       ] }),
-      jsx("p", { style: textStyle("14px", "var(--ui-text-secondary)"), children: "Configuração local e segura para revisar capacidades antes de qualquer integração." }),
+      jsx("p", { style: textStyle("14px", "var(--ui-text-secondary)"), children: "Local, secure setup for reviewing capabilities before any integration." }),
     ] }),
-    jsx("nav", { "aria-label": "Etapas da configuração", style: { display: "flex", gap: "8px", marginTop: "28px", flexWrap: "wrap" }, children: STEPS.map((label, index) => jsx("button", {
+    jsx("nav", { "aria-label": "Configuration steps", style: { display: "flex", gap: "8px", marginTop: "28px", flexWrap: "wrap" }, children: STEPS.map((label, index) => jsx("button", {
       key: label, type: "button", disabled: index > draft.step, onClick: () => update({ step: index }), "aria-current": index === draft.step ? "step" : undefined,
       style: { padding: "8px 10px", border: 0, borderBottom: `2px solid ${index === draft.step ? "var(--ui-accent)" : "var(--ui-stroke-secondary)"}`, background: "transparent", color: index === draft.step ? "var(--ui-text-primary)" : "var(--ui-text-secondary)" },
       children: `${index + 1}. ${label}`,
     })) }),
-    jsx(Section, { title: "Visão geral", children: jsx("div", { style: { padding: "18px", border: "1px solid var(--ui-stroke-secondary)", borderRadius: "10px" }, children: [
-      jsx("strong", { children: "Primeiro uso" }),
-      jsx("p", { style: textStyle("14px", "var(--ui-text-secondary)"), children: "Escolha um modo e revise o catálogo. Os controles abaixo alteram somente este rascunho local." }),
-      jsx(QueryMessage, { query: configuration, loading: "Carregando configuração…", error: "Não foi possível carregar a configuração." }),
-      configuredMode ? jsx(Badge, { children: `Modo configurado: ${configuredMode}` }) : null,
+    jsx(Section, { title: "Overview", children: jsx("div", { style: { padding: "18px", border: "1px solid var(--ui-stroke-secondary)", borderRadius: "10px" }, children: [
+      jsx("strong", { children: "First use" }),
+      jsx("p", { style: textStyle("14px", "var(--ui-text-secondary)"), children: "Choose a mode and review the catalog. The controls below only update this local draft." }),
+      jsx(QueryMessage, { query: configuration, loading: "Loading configuration…", error: "Could not load configuration." }),
+      configuredMode ? jsx(Badge, { children: `Configured mode: ${configuredMode}` }) : null,
     ] }) }),
-    jsx(Section, { title: "Modo de acesso", children: [
-      jsx(Card, { title: "Aplicativo administrado (Application)", description: "O aplicativo age conforme uma configuração administrada pelo tenant.", selected: draft.mode === "application", onClick: () => update({ mode: "application" }), children: jsx("span", { style: textStyle("12px", "var(--ui-text-tertiary)"), children: "Disponível para revisão local" }) }),
-      jsx(Card, { title: "Conta Microsoft (Delegated)", description: "O Hermes agiria em nome da pessoa conectada, respeitando seus próprios acessos.", disabled: true, selected: false, children: jsx("span", { style: textStyle("12px", "var(--ui-text-tertiary)"), children: "Indisponível nesta primeira versão" }) }),
+    jsx(Section, { title: "Access mode", children: [
+      jsx(Card, { title: "Managed application (Application)", description: "The application acts according to configuration managed by your tenant.", selected: draft.mode === "application", onClick: () => update({ mode: "application" }), children: jsx("span", { style: textStyle("12px", "var(--ui-text-tertiary)"), children: "Available for local review" }) }),
+      jsx(Card, { title: "Microsoft account (Delegated)", description: "Hermes would act on behalf of the signed-in person, respecting their own access.", disabled: true, selected: false, children: jsx("span", { style: textStyle("12px", "var(--ui-text-tertiary)"), children: "Unavailable in this initial version" }) }),
     ] }),
-    jsx(Section, { title: "Capacidades disponíveis", children: [
-      jsx(QueryMessage, { query: capabilities, loading: "Carregando capacidades…", error: "Não foi possível carregar as capacidades.", empty: "Nenhuma capacidade foi publicada pelo dashboard." }),
-      capabilityRows.length ? jsx("p", { role: "status", "aria-live": "polite", style: textStyle("13px", "var(--ui-text-secondary)"), children: `${selectedCount} operação(ões) de leitura selecionada(s) de ${readCapabilityCount}. Escritas retidas permanecem visíveis e não selecionáveis.` }) : null,
+    jsx(Section, { title: "Available capabilities", children: [
+      jsx(QueryMessage, { query: capabilities, loading: "Loading capabilities…", error: "Could not load capabilities.", empty: "No capabilities were published by the dashboard." }),
+      capabilityRows.length ? jsx("p", { role: "status", "aria-live": "polite", style: textStyle("13px", "var(--ui-text-secondary)"), children: `${selectedCount} read operation(s) selected out of ${readCapabilityCount}. Withheld write operations remain visible and cannot be selected.` }) : null,
       capabilityGroups.length ? jsx("div", { style: { display: "grid", gridTemplateColumns: "repeat(auto-fit, minmax(230px, 1fr))", gap: "12px" }, children: capabilityGroups.map((group) => jsx("div", { key: group.service, style: { padding: "14px", border: "1px solid var(--ui-stroke-secondary)", borderRadius: "8px" }, children: [
         jsx("strong", { children: group.service }),
         jsx("ul", { style: { paddingLeft: "18px", marginBottom: 0 }, children: group.items.map((item) => jsx("li", { key: `${item.service}.${item.operation}`, style: textStyle("13px", "var(--ui-text-secondary)"), children: [
-          `${item.operation}${item.write ? " (escrita retida; não habilitada)" : ""} — ${item.status.reason}`,
+          `${item.operation}${item.write ? " (write withheld; not enabled)" : ""} — ${item.status.reason}`,
           jsx(CapabilitySelection, { item, mode: capabilityMode, selected: boundedSelected(draft.selected), onToggle: toggleSelection }),
           jsx(CapabilityHelper, { item, mode: capabilityMode }),
         ] })) }),
       ] })) }) : null,
     ] }),
-    jsx(Section, { title: "Pré-verificação local", children: jsx("div", { style: { padding: "16px", border: "1px solid var(--ui-stroke-secondary)", borderRadius: "10px" }, children: [
-      jsx("strong", { children: "Ambiente local" }),
-      jsx("p", { style: textStyle("13px", "var(--ui-text-secondary)"), children: "Esta verificação não contata a Microsoft e não confirma um tenant." }),
-      jsx(QueryMessage, { query: preflight, loading: "Executando pré-verificação…", error: "Não foi possível executar a pré-verificação." }),
+    jsx(Section, { title: "Local preflight", children: jsx("div", { style: { padding: "16px", border: "1px solid var(--ui-stroke-secondary)", borderRadius: "10px" }, children: [
+      jsx("strong", { children: "Local environment" }),
+      jsx("p", { style: textStyle("13px", "var(--ui-text-secondary)"), children: "This check does not contact Microsoft or verify a tenant." }),
+      jsx(QueryMessage, { query: preflight, loading: "Running preflight…", error: "Could not run preflight." }),
       preflightData ? jsx("div", { children: [
-        jsx("p", { style: textStyle("13px", "var(--ui-text-secondary)"), children: preflightData.locally_ready ? "Pronto para revisão local." : "Revisão local bloqueada até corrigir os requisitos informados pelo dashboard." }),
-        jsx(Badge, { children: `Status remoto informado pelo dashboard (não verificado aqui): ${preflightData.remote_verification}` }),
+        jsx("p", { style: textStyle("13px", "var(--ui-text-secondary)"), children: preflightData.locally_ready ? "Ready for local review." : "Local review is blocked until the dashboard-reported requirements are resolved." }),
+        jsx(Badge, { children: `Remote status reported by the dashboard (not verified here): ${preflightData.remote_verification}` }),
         jsx(PreflightDetails, { data: preflightData }),
       ] }) : null,
     ] }) }),
     blockedMessage ? jsx("p", { role: "alert", "aria-live": "polite", style: { ...textStyle("13px", "var(--ui-text-secondary)"), marginTop: "18px" }, children: blockedMessage }) : null,
     jsx("footer", { style: { display: "flex", justifyContent: "space-between", marginTop: "28px" }, children: [
-      jsx(Button, { onClick: previous, disabled: draft.step === 0, children: "Voltar" }),
-      jsx(Button, { onClick: next, disabled: draft.step < STEPS.length - 1 && !canAdvance, children: draft.step === STEPS.length - 1 ? "Concluir revisão local" : "Continuar" }),
+      jsx(Button, { onClick: previous, disabled: draft.step === 0, children: "Previous" }),
+      jsx(Button, { onClick: next, disabled: draft.step < STEPS.length - 1 && !canAdvance, children: draft.step === STEPS.length - 1 ? "Complete local review" : "Continue" }),
     ] }),
   ] });
 }
@@ -370,6 +370,6 @@ export default {
   register(ctx) {
     ctx.register({ id: "microsoft365-route", area: ROUTES_AREA, data: { path: "/microsoft365" }, render: () => jsx(Microsoft365Page, { ctx }) });
     ctx.register({ id: "microsoft365-sidebar", area: SIDEBAR_NAV_AREA, data: { path: "/microsoft365", label: "Microsoft 365", codicon: "cloud" } });
-    ctx.register({ id: "microsoft365-command", area: PALETTE_AREA, data: { label: "Configurar Microsoft 365", keywords: ["Microsoft", "365", "configuração"] }, run: () => host.navigate("/microsoft365") });
+    ctx.register({ id: "microsoft365-command", area: PALETTE_AREA, data: { label: "Configure Microsoft 365", keywords: ["Microsoft", "365", "configuration"] }, run: () => host.navigate("/microsoft365") });
   },
 };
