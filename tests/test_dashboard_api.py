@@ -51,6 +51,54 @@ def test_configuration_put_persists_only_plugin_settings(monkeypatch):
     assert "tenant-sentinel" not in json.dumps(response.json())
 
 
+def test_capabilities_put_updates_only_operation_flags(monkeypatch):
+    saved = []
+    original = {
+        "other": {"keep": True},
+        "plugins": {"entries": {"microsoft365": {"settings": {
+            "tenant_id": "tenant-sentinel", "client_id": "client-sentinel", "user_id": "user-sentinel",
+            "authentication_mode": "application", "capabilities": {"outlook": {"search": True}},
+        }}}},
+    }
+    monkeypatch.setattr(plugin_api, "load_config", lambda: original)
+    monkeypatch.setattr(plugin_api, "save_config", lambda config, **kwargs: saved.append(config))
+    client = TestClient(plugin_api.create_app())
+    capabilities = {"sharepoint": {"list_sites": True, "create_list": False}}
+
+    response = client.put("/configuration/capabilities", json={"capabilities": capabilities})
+
+    assert response.status_code == 200
+    assert response.json() == {"capabilities": capabilities}
+    assert saved == [{
+        "other": {"keep": True},
+        "plugins": {"entries": {"microsoft365": {"settings": {
+            "tenant_id": "tenant-sentinel", "client_id": "client-sentinel", "user_id": "user-sentinel",
+            "authentication_mode": "application", "capabilities": capabilities,
+        }}}},
+    }]
+    assert "tenant-sentinel" not in response.text
+    assert "client-sentinel" not in response.text
+    assert "user-sentinel" not in response.text
+
+
+@pytest.mark.parametrize("capabilities", [
+    {"unknown_service": {"read": True}},
+    {"sharepoint": {"unknown_operation": True}},
+    {"sharepoint": {"search": "true"}},
+])
+def test_capabilities_put_rejects_unknown_or_non_boolean_flags(monkeypatch, capabilities):
+    saved = []
+    monkeypatch.setattr(plugin_api, "load_config", lambda: {})
+    monkeypatch.setattr(plugin_api, "save_config", lambda config, **kwargs: saved.append(config))
+
+    response = TestClient(plugin_api.create_app()).put(
+        "/configuration/capabilities", json={"capabilities": capabilities}
+    )
+
+    assert response.status_code == 400
+    assert saved == []
+
+
 def test_capabilities_contains_every_registry_operation(client):
     response = client.get("/capabilities")
     assert response.status_code == 200

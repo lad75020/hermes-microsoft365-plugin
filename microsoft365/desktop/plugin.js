@@ -20,6 +20,10 @@ function isConfigurationResponse(value) {
     && typeof value.user_id_configured === "boolean";
 }
 
+function isCapabilitiesSaveResponse(value) {
+  return isRecord(value) && isRecord(value.capabilities);
+}
+
 function isCapabilitiesResponse(value) {
   return isRecord(value)
     && (value.authentication_mode === "application" || value.authentication_mode === "delegated")
@@ -156,6 +160,27 @@ function boundedSelected(value) {
     .slice(0, MAX_SELECTED_OPERATIONS);
 }
 
+function selectedOperationsFromConfiguration(capabilities, operations) {
+  if (!isRecord(capabilities) || !Array.isArray(operations)) return [];
+  return boundedSelected(operations
+    .filter((item) => item.status.executable === true
+      && isRecord(capabilities[item.service])
+      && capabilities[item.service][item.operation] === true)
+    .map((item) => stableOperationId(item.service, item.operation)));
+}
+
+function capabilitiesFromSelection(operations, selected) {
+  const selectedIds = new Set(boundedSelected(selected));
+  const capabilities = {};
+  for (const item of operations) {
+    if (!isRecord(item) || typeof item.service !== "string" || typeof item.operation !== "string") continue;
+    if (!isRecord(capabilities[item.service])) capabilities[item.service] = {};
+    capabilities[item.service][item.operation] = item.status.executable === true
+      && selectedIds.has(stableOperationId(item.service, item.operation));
+  }
+  return capabilities;
+}
+
 function safeText(value, fallback = "unknown") {
   if (typeof value !== "string") return fallback;
   return value.replace(/[\u0000-\u001f\u007f]/g, " ").trim().slice(0, 240) || fallback;
@@ -251,16 +276,18 @@ function CapabilityHelper({ item, mode }) {
 }
 
 function CapabilitySelection({ item, mode, selected, onToggle }) {
-  // Every implemented operation is selectable; a write is labelled with the approval it needs.
+  // Every executable operation is selectable; a write is labelled with the approval it needs.
   const row = sanitizeCapabilityRow(item, mode);
+  const unavailable = row.executable !== true;
   return jsx("label", {
-    style: { display: "flex", alignItems: "flex-start", gap: "8px", marginTop: "10px" },
+    style: { display: "flex", alignItems: "flex-start", gap: "8px", marginTop: "10px", opacity: unavailable ? 0.6 : 1 },
     children: [
       jsx("input", {
         type: "checkbox",
         checked: selected.includes(row.id),
-        onChange: () => onToggle(row.id),
-        "aria-label": `${row.service} ${row.operation}`,
+        disabled: unavailable,
+        onChange: () => { if (!unavailable) onToggle(row.id); },
+        "aria-label": `${row.service} ${row.operation}${unavailable ? ": unavailable in this authentication mode" : ""}`,
       }),
       jsx("span", { children: row.write
         ? "Write operation: each call requires host approval."
@@ -272,6 +299,10 @@ function CapabilitySelection({ item, mode, selected, onToggle }) {
 function Microsoft365Page({ ctx }) {
   const [draft, setDraft] = useState(INITIAL_DRAFT);
   const [loaded, setLoaded] = useState(false);
+  const [configurationHydrated, setConfigurationHydrated] = useState(false);
+  const [draftDirty, setDraftDirty] = useState(false);
+  const [savingCapabilities, setSavingCapabilities] = useState(false);
+  const [capabilitiesMessage, setCapabilitiesMessage] = useState("");
   const key = storageName();
   const configuration = useDashboardQuery(ctx, "/configuration", isConfigurationResponse);
   const capabilities = useDashboardQuery(ctx, "/capabilities", isCapabilitiesResponse);
@@ -280,8 +311,8 @@ function Microsoft365Page({ ctx }) {
   useEffect(() => {
     let active = true;
     Promise.resolve(ctx.storage.get(key)).then((saved) => {
-      if (active && saved && typeof saved === "object") {
-        setDraft({ ...INITIAL_DRAFT, ...saved, selected: boundedSelected(saved.selected), step: Math.max(0, Math.min(STEPS.length - 1, Number(saved.step) || 0)) });
+      if (active && isRecord(saved)) {
+        setDraft((current) => ({ ...current, step: Math.max(0, Math.min(STEPS.length - 1, Number(saved.step) || 0)) }));
       }
       if (active) setLoaded(true);
     }).catch(() => { if (active) setLoaded(true); });
@@ -289,26 +320,66 @@ function Microsoft365Page({ ctx }) {
   }, [ctx, key]);
 
   useEffect(() => {
-    if (loaded) ctx.storage.set(key, { step: draft.step, mode: draft.mode, selected: boundedSelected(draft.selected) });
-  }, [ctx, draft, key, loaded]);
+    if (loaded) ctx.storage.set(key, { step: draft.step });
+  }, [ctx, draft.step, key, loaded]);
+
+  useEffect(() => {
+    if (!loaded || configurationHydrated || !configuration.data || !capabilities.data) return;
+    setDraft((current) => ({
+      ...current,
+      mode: configuration.data.authentication_mode,
+      selected: selectedOperationsFromConfiguration(configuration.data.capabilities, capabilities.data.operations),
+    }));
+    setConfigurationHydrated(true);
+  }, [capabilities.data, configuration.data, configurationHydrated, loaded]);
 
   const update = (patch) => setDraft((current) => ({ ...current, ...patch }));
-  const toggleSelection = (id) => update({ selected: boundedSelected(draft.selected.includes(id)
-    ? draft.selected.filter((item) => item !== id)
-    : [...draft.selected, id]) });
+  const toggleSelection = (id) => {
+    setDraft((current) => ({ ...current, selected: boundedSelected(current.selected.includes(id)
+      ? current.selected.filter((item) => item !== id)
+      : [...current.selected, id]) }));
+    setDraftDirty(true);
+    setCapabilitiesMessage("");
+  };
   const next = () => update({ step: Math.min(STEPS.length - 1, draft.step + 1) });
   const previous = () => update({ step: Math.max(0, draft.step - 1) });
   const capabilityRows = capabilities.data ? capabilities.data.operations : [];
   const capabilityGroups = groupCapabilities(capabilityRows);
-  const readCapabilityCount = capabilityRows.filter((item) => item.write !== true).length;
-  const selectedCount = capabilityRows.filter((item) => item.write !== true
-    && boundedSelected(draft.selected).includes(stableOperationId(item.service, item.operation))).length;
+  const selectedCount = capabilityRows.filter((item) =>
+    boundedSelected(draft.selected).includes(stableOperationId(item.service, item.operation))).length;
   const configuredMode = configuration.data && configuration.data.authentication_mode;
   const capabilityMode = capabilities.data && capabilities.data.authentication_mode;
   const preflightData = preflight.data;
   const progressionState = { mode: draft.mode, capabilities, configuration, preflight };
   const canAdvance = canAdvanceFromStep(draft.step, progressionState);
   const blockedMessage = blockedStepMessage(draft.step, progressionState);
+
+  const saveCapabilities = async () => {
+    if (!capabilities.data || !configurationHydrated) {
+      setCapabilitiesMessage("Wait for the current configuration and capability list to load before saving.");
+      return;
+    }
+    setSavingCapabilities(true);
+    setCapabilitiesMessage("");
+    try {
+      const saved = await ctx.rest("/configuration/capabilities", {
+        method: "PUT",
+        body: { capabilities: capabilitiesFromSelection(capabilityRows, draft.selected) },
+      });
+      if (!isCapabilitiesSaveResponse(saved)) throw new Error("Invalid capability save response.");
+      setDraft((current) => ({
+        ...current,
+        selected: selectedOperationsFromConfiguration(saved.capabilities, capabilityRows),
+      }));
+      setDraftDirty(false);
+      setCapabilitiesMessage("Capabilities saved to the Microsoft 365 plugin settings.");
+      await Promise.all([configuration.refetch(), preflight.refetch()]);
+    } catch {
+      setCapabilitiesMessage("Could not save capabilities. Check the selection and try again.");
+    } finally {
+      setSavingCapabilities(false);
+    }
+  };
 
   return jsx("main", { style: { maxWidth: "940px", padding: "32px", margin: "0 auto" }, children: [
     jsx("header", { children: [
@@ -335,15 +406,20 @@ function Microsoft365Page({ ctx }) {
     ] }),
     jsx(Section, { title: "Available capabilities", children: [
       jsx(QueryMessage, { query: capabilities, loading: "Loading capabilities…", error: "Could not load capabilities.", empty: "No capabilities were published by the dashboard." }),
-      capabilityRows.length ? jsx("p", { role: "status", "aria-live": "polite", style: textStyle("13px", "var(--ui-text-secondary)"), children: `${selectedCount} read operation(s) selected out of ${readCapabilityCount}. Withheld write operations remain visible and cannot be selected.` }) : null,
+      capabilityRows.length ? jsx("p", { role: "status", "aria-live": "polite", style: textStyle("13px", "var(--ui-text-secondary)"), children: `${selectedCount} operation(s) selected out of ${capabilityRows.length}. Operations unavailable in this authentication mode are visible but disabled. Selected writes still require host approval.` }) : null,
       capabilityGroups.length ? jsx("div", { style: { display: "grid", gridTemplateColumns: "repeat(auto-fit, minmax(230px, 1fr))", gap: "12px" }, children: capabilityGroups.map((group) => jsx("div", { key: group.service, style: { padding: "14px", border: "1px solid var(--ui-stroke-secondary)", borderRadius: "8px" }, children: [
         jsx("strong", { children: group.service }),
         jsx("ul", { style: { paddingLeft: "18px", marginBottom: 0 }, children: group.items.map((item) => jsx("li", { key: `${item.service}.${item.operation}`, style: textStyle("13px", "var(--ui-text-secondary)"), children: [
-          `${item.operation}${item.write ? " (write withheld; not enabled)" : ""} — ${item.status.reason}`,
+          `${item.operation}${item.write ? " (write; host approval required)" : ""} — ${item.status.reason}`,
           jsx(CapabilitySelection, { item, mode: capabilityMode, selected: boundedSelected(draft.selected), onToggle: toggleSelection }),
           jsx(CapabilityHelper, { item, mode: capabilityMode }),
         ] })) }),
       ] })) }) : null,
+      jsx("div", { style: { marginTop: "16px" }, children: [
+        jsx(Button, { onClick: saveCapabilities, disabled: savingCapabilities || !configurationHydrated || !capabilities.data, children: savingCapabilities ? "Saving…" : "Save capabilities" }),
+        draftDirty ? jsx("p", { style: textStyle("12px", "var(--ui-text-secondary)"), children: "Unsaved capability changes" }) : null,
+        capabilitiesMessage ? jsx("p", { role: "status", "aria-live": "polite", style: textStyle("13px", "var(--ui-text-secondary)"), children: capabilitiesMessage }) : null,
+      ] }),
     ] }),
     jsx(Section, { title: "Local preflight", children: jsx("div", { style: { padding: "16px", border: "1px solid var(--ui-stroke-secondary)", borderRadius: "10px" }, children: [
       jsx("strong", { children: "Local environment" }),

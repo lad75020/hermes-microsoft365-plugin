@@ -38,7 +38,7 @@ def test_permission_helper_renders_truthful_sanitized_capability_details():
         "Implementation status", "capabilityChecklist", "readOnly: true", "textarea",
     ):
         assert text in source
-    assert "write withheld; not enabled" in source
+    assert "write; host approval required" in source
     assert "does not confirm admin consent" in source
     assert "row.permissions" in source
     assert "row.service" in source
@@ -113,6 +113,43 @@ def test_wizard_navigation_is_honest_and_completion_is_local_only():
     assert "success" not in source.lower()
 
 
+def test_capabilities_load_from_configuration_and_save_through_scoped_api():
+    source = PLUGIN.read_text(encoding="utf-8")
+    for text in (
+        "selectedOperationsFromConfiguration", "configuration.data.capabilities",
+        "capabilitiesFromSelection", 'ctx.rest("/configuration/capabilities"',
+        'method: "PUT"', "Save capabilities", "configuration.refetch()", "preflight.refetch()",
+    ):
+        assert text in source
+    assert "ctx.storage.set(key, { step: draft.step })" in source
+    assert "ctx.storage.set(key, { step: draft.step, mode:" not in source
+
+
+def test_capability_save_uses_configured_selection_and_disables_unsupported_operations():
+    source = PLUGIN.read_text(encoding="utf-8")
+    helpers = source[source.index("function stableOperationId"):source.index("function safeText")]
+    script = """
+const assert = require('node:assert/strict');
+const MAX_SELECTED_OPERATIONS = 64;
+function isRecord(value) { return value !== null && typeof value === 'object' && !Array.isArray(value); }
+""" + helpers + """
+const rows = [
+  {service: 'sharepoint', operation: 'list_sites', status: {executable: true}},
+  {service: 'teams', operation: 'send_messages', status: {executable: false}},
+];
+const selected = selectedOperationsFromConfiguration(
+  {sharepoint: {list_sites: true}, teams: {send_messages: true}}, rows,
+);
+assert.deepEqual(selected, [stableOperationId('sharepoint', 'list_sites')]);
+assert.deepEqual(capabilitiesFromSelection(rows, selected), {
+  sharepoint: {list_sites: true}, teams: {send_messages: false},
+});
+"""
+    result = subprocess.run(["node", "-"], input=script, capture_output=True, text=True, check=False)
+    assert result.returncode == 0, result.stderr
+    assert "disabled: unavailable" in source
+
+
 def test_permission_helper_preserves_honest_query_states():
     source = PLUGIN.read_text(encoding="utf-8")
     assert "Loading capabilities…" in source
@@ -166,8 +203,8 @@ def test_capability_catalog_renders_bounded_accessible_local_selection():
     ):
         assert text in source
     assert "selected: boundedSelected(draft.selected)" in source
-    assert "PUT" not in source
-    assert "fetch(" not in source
+    assert 'ctx.rest("/configuration/capabilities"' in source
+    assert "fetch(" not in source.replace("refetch(", "")
 
 
 def test_capability_selection_never_persists_raw_identifiers_and_labels_writes():

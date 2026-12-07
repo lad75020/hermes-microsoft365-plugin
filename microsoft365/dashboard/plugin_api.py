@@ -7,6 +7,11 @@ from __future__ import annotations
 
 from copy import deepcopy
 from dataclasses import asdict
+from importlib import import_module
+from importlib.machinery import ModuleSpec
+from importlib.util import module_from_spec
+from pathlib import Path
+import sys
 from typing import Any
 
 try:
@@ -18,9 +23,24 @@ except ImportError:  # pragma: no cover - the host supplies FastAPI
     Request = Any  # type: ignore[misc,assignment]
     JSONResponse = None  # type: ignore[assignment]
 
-# Hermes imports the manifest entry as a top-level module, not as a package member.
-from microsoft365.contract import ConfigurationError, OPERATION_REGISTRY, Settings, operation_status
-from microsoft365.preflight import build_preflight, operation_permissions
+# Hermes loads this entry by file path without putting the installed package on
+# sys.path. Resolve sibling modules in a private package rooted at this install.
+if __package__:
+    _package = __package__.rsplit(".", 1)[0]
+else:
+    _package = f"{__name__}_local"
+    _spec = ModuleSpec(_package, loader=None, is_package=True)
+    _spec.submodule_search_locations = [str(Path(__file__).resolve().parents[1])]
+    sys.modules.setdefault(_package, module_from_spec(_spec))
+
+_contract = import_module(f"{_package}.contract")
+_preflight = import_module(f"{_package}.preflight")
+ConfigurationError = _contract.ConfigurationError
+OPERATION_REGISTRY = _contract.OPERATION_REGISTRY
+Settings = _contract.Settings
+operation_status = _contract.operation_status
+build_preflight = _preflight.build_preflight
+operation_permissions = _preflight.operation_permissions
 
 try:  # Hermes is optional when this package is tested outside the host.
     from hermes_cli.config import load_config, save_config
@@ -119,6 +139,35 @@ def _save_settings(settings: Settings) -> None:
     save_config(config)
 
 
+def _save_capabilities(raw_capabilities: Any) -> dict[str, dict[str, bool]]:
+    """Validate and save only the operation flags, preserving IDs and other settings."""
+    validated = Settings.from_mapping({"capabilities": raw_capabilities})
+    capabilities = {service: dict(operations) for service, operations in validated.capabilities.items()}
+
+    config = deepcopy(load_config() or {})
+    if not isinstance(config, dict):
+        raise ConfigurationError("configuration is not an object")
+    node = config
+    for key in _PLUGIN_PATH[:-1]:
+        existing = node.get(key)
+        if existing is None:
+            existing = {}
+            node[key] = existing
+        if not isinstance(existing, dict):
+            raise ConfigurationError("configuration is not an object")
+        node = existing
+    current = node.get(_PLUGIN_PATH[-1])
+    if current is None:
+        current = {}
+    if not isinstance(current, dict):
+        raise ConfigurationError("plugin settings are not an object")
+    updated = deepcopy(current)
+    updated["capabilities"] = capabilities
+    node[_PLUGIN_PATH[-1]] = updated
+    save_config(config)
+    return capabilities
+
+
 router = APIRouter() if APIRouter is not None else None
 
 
@@ -139,6 +188,19 @@ if router is not None:
         except Exception:
             return _error(400, "configuration could not be saved")
         return _configuration_response(settings)
+
+    @router.put("/configuration/capabilities")
+    async def put_capabilities(request: Request) -> Any:
+        try:
+            body = await request.json()
+            if not isinstance(body, dict) or set(body) != {"capabilities"}:
+                raise ConfigurationError("request body must contain only capabilities")
+            capabilities = _save_capabilities(body["capabilities"])
+        except (ConfigurationError, TypeError, ValueError):
+            return _error(400, "invalid capabilities")
+        except Exception:
+            return _error(400, "capabilities could not be saved")
+        return {"capabilities": capabilities}
 
     @router.get("/capabilities")
     async def get_capabilities() -> dict[str, Any]:
