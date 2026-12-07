@@ -22,7 +22,7 @@ dependencies = [
   "microsoft-kiota-serialization-form==1.12.3",
   "microsoft-kiota-serialization-json==1.14.2",
   "microsoft-kiota-serialization-multipart==1.12.3",
-  "microsoft-kiota-serialization-text==1.12.3",
+  "microsoft-kiota-serialization-text==1.19.0",
 ]
 
 [project.optional-dependencies]
