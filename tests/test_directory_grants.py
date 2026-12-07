@@ -28,6 +28,8 @@ def fixture(monkeypatch, assignments=None, roles=None):
         request = builder.to_get_request_information(kwargs.get('configuration'))
         assert kwargs['method'] == 'GET'
         calls.append(request)
+        if urlsplit(request.url).path.endswith('/appRoleAssignments') and '%24filter' in request.query_parameters:
+            raise RuntimeError('Graph rejects a filter on this relationship')
         page = pages.pop(0)
         if isinstance(page, Exception):
             raise page
@@ -41,7 +43,7 @@ def test_write_grant_metadata_uses_real_directory_builders(monkeypatch):
     assert dg.check_grants(Settings(client_id=CLIENT, tenant_id='tenant'), 'outlook.send') == 'grant_found'
     assert [urlsplit(r.url).path for r in calls] == ['/servicePrincipals', '/servicePrincipals', f'/servicePrincipals/{PRINCIPAL}/appRoleAssignments']
     assert calls[0].query_parameters['%24filter'] == f"appId eq '{GRAPH}'"
-    assert calls[2].query_parameters['%24filter'] == f"resourceId eq '{RESOURCE}'"
+    assert '%24filter' not in calls[2].query_parameters
 
 
 def test_unrelated_resource_cannot_supply_grant(monkeypatch):
@@ -67,6 +69,33 @@ def test_complete_empty_assignments_are_missing(monkeypatch):
     assert dg.check_grants(Settings(client_id=CLIENT), 'outlook.send') == 'grant_missing'
 
 
+def test_batch_checks_all_saved_permissions_once(monkeypatch):
+    dg, calls, pages = fixture(monkeypatch)
+    pages[0].value[0].app_roles.append(NS(
+        id=UUID('55555555-5555-5555-5555-555555555555'), value='Sites.Read.All',
+        is_enabled=True, allowed_member_types=['Application'],
+    ))
+    settings = Settings(client_id=CLIENT, capabilities={
+        'outlook': {'send': True}, 'sharepoint': {'list_sites': True, 'list_lists': True},
+        'teams': {'list_teams': True},
+    })
+    assert dg.check_configured_grants(settings) == [
+        {'permission': 'Mail.Send', 'status': 'granted', 'operations': ['outlook.send']},
+        {'permission': 'Sites.Read.All', 'status': 'not_granted', 'operations': ['sharepoint.list_lists', 'sharepoint.list_sites']},
+        {'permission': 'Team.ReadBasic.All', 'status': 'unknown', 'operations': ['teams.list_teams']},
+    ]
+    assert len(calls) == 3
+
+
+def test_batch_does_not_authenticate_for_empty_or_delegated_selection(monkeypatch):
+    from microsoft365 import directory_grants as dg
+    monkeypatch.setattr(dg, 'create_graph_client', lambda settings: pytest.fail('must not authenticate'))
+    assert dg.check_configured_grants(Settings()) == []
+    assert dg.check_configured_grants(Settings(authentication_mode='delegated', capabilities={
+        'teams': {'list_teams': True},
+    })) == [{'permission': 'Team.ReadBasic.All', 'status': 'unknown', 'operations': ['teams.list_teams']}]
+
+
 def test_delegated_does_not_expand_scopes_or_create_client(monkeypatch):
     dg, calls, _ = fixture(monkeypatch)
     monkeypatch.setattr(dg, 'create_graph_client', lambda settings: pytest.fail('must not authenticate'))
@@ -76,7 +105,7 @@ def test_delegated_does_not_expand_scopes_or_create_client(monkeypatch):
 
 def next_link(**changes):
     from urllib.parse import urlencode
-    query = {'$filter': f"resourceId eq '{RESOURCE}'", '$select': 'resourceId,principalId,appRoleId', '$top': '100', '$skiptoken': 'next'}
+    query = {'$select': 'resourceId,principalId,appRoleId', '$top': '100', '$skiptoken': 'next'}
     query.update(changes)
     return f'https://graph.microsoft.com/v1.0/servicePrincipals/{PRINCIPAL}/appRoleAssignments?' + urlencode(query)
 

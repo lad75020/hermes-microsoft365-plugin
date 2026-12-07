@@ -90,6 +90,34 @@ def check_grants(settings, key: str) -> str:
     if (mode != 'application' or support is None or not support.permissions
             or not operation_status(mode, definition.service, definition.operation).executable):
         return 'unavailable'
+    states = _permission_states(settings, support.permissions)
+    if 'unknown' in states.values():
+        return 'grant_unknown'
+    return 'grant_found' if all(state == 'granted' for state in states.values()) else 'grant_missing'
+
+
+def check_configured_grants(settings) -> list[dict]:
+    """Check each distinct permission required by the persisted operation selection."""
+    if settings is None:
+        return []
+    required_by = {}
+    for key, definition in OPERATION_REGISTRY.items():
+        if definition.operation not in settings.selected(definition.service):
+            continue
+        support = definition.support_for(settings.authentication_mode)
+        for permission in support.permissions if support is not None else ():
+            required_by.setdefault(permission, []).append(key)
+    states = _permission_states(settings, required_by)
+    return [
+        {'permission': permission, 'status': states[permission], 'operations': sorted(required_by[permission])}
+        for permission in sorted(required_by)
+    ]
+
+
+def _permission_states(settings, permissions) -> dict[str, str]:
+    unknown = dict.fromkeys(permissions, 'unknown')
+    if not unknown or settings.authentication_mode != 'application':
+        return unknown
     try:
         app_id = _id(settings.client_id)
         client = create_graph_client(settings)
@@ -98,7 +126,7 @@ def check_grants(settings, key: str) -> str:
         resource_id, principal_id = _id(resource.id), _id(principal.id)
         roles = resource.app_roles
         if not isinstance(roles, list):
-            return 'grant_unknown'
+            return unknown
         role_map = {}
         values = set()
         for role in roles:
@@ -110,11 +138,11 @@ def check_grants(settings, key: str) -> str:
                     raise ValueError('invalid role')
                 role_map[role_id] = role.value
                 values.add(role.value)
-        # Missing is meaningful only if every required name is authoritatively mapped.
-        if not set(support.permissions) <= values:
-            return 'grant_unknown'
+
         query = AppRoleAssignmentsRequestBuilder.AppRoleAssignmentsRequestBuilderGetQueryParameters(
-            filter=f"resourceId eq '{resource_id}'", select=['resourceId', 'principalId', 'appRoleId'], top=PAGE_SIZE,
+            # Graph can reject resourceId filtering on this relationship. Match the
+            # resource locally after reading the bounded, principal-scoped collection.
+            select=['resourceId', 'principalId', 'appRoleId'], top=PAGE_SIZE,
         )
         rows = _collection(client, client.service_principals.by_service_principal_id(principal_id).app_role_assignments, query)
         granted = set()
@@ -127,8 +155,11 @@ def check_grants(settings, key: str) -> str:
             if role_id not in role_map:
                 raise ValueError('unmapped assignment')
             granted.add(role_map[role_id])
-        return 'grant_found' if set(support.permissions) <= granted else 'grant_missing'
+        return {
+            permission: ('granted' if permission in granted else 'not_granted') if permission in values else 'unknown'
+            for permission in unknown
+        }
     except Exception:
         # Directory denial, auth failure, incomplete data and SDK errors all stay unknown.
         # No identity, Graph payload, exception text or token content crosses this boundary.
-        return 'grant_unknown'
+        return unknown

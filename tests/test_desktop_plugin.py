@@ -110,7 +110,7 @@ def test_wizard_navigation_is_honest_and_completion_is_local_only():
     assert "tenant consent" not in source.lower()
     assert "consentimento do tenant" not in source.lower()
     assert "sucesso remoto" not in source.lower()
-    assert "success" not in source.lower()
+    assert "success" not in source.replace("var(--ui-success)", "").lower()
 
 
 def test_capabilities_load_from_configuration_and_save_through_scoped_api():
@@ -174,12 +174,12 @@ click('Continue');
 click('Continue');
 assert.deepEqual(sections(), ['Identity']);
 click('Continue');
-assert.deepEqual(sections(), ['Local readiness']);
+assert.deepEqual(sections(), ['Authorisation Check']);
 assert(nodes(render()).some(node => node.type === LocalGraphChecks));
-assert.equal(control('Continue').disabled, true);
-fixtures['/preflight'].locally_ready = true;
 click('Continue');
 assert.deepEqual(sections(), ['Review']);
+assert.equal(control('Complete local review').disabled, true);
+fixtures['/preflight'].locally_ready = true;
 click('Complete local review');
 assert(nodes(render()).some(node => node.role === 'status' && node.children === 'Local review complete.'));
 
@@ -187,32 +187,30 @@ state.length = 0;
 const calls = [];
 const probe = () => {
   cursor = 0;
-  return nodes(LocalGraphChecks({
-    ctx: {rest: async (...args) => { calls.push(args); return {operation: 'outlook.send', status: 'grant_found'}; }},
-    capabilities: {operations: [
-      {key: 'outlook.send', write: true, permissions: ['Mail.Send'], status: {executable: true}},
-      {key: 'sharepoint.list_sites', write: false, permissions: ['Sites.Read.All'], status: {executable: true}},
-      {key: 'teams.send_messages', write: true, status: {executable: false}},
-    ]},
-    preflight: {locally_ready: false, authentication_mode: 'application', operation_status: {
-      'sharepoint.list_sites': {executable: true, write: false, permissions: ['Sites.Read.All']},
-      'outlook.send': {executable: true, write: true, permissions: ['Mail.Send']},
-    }},
-    hasConfiguredUser: false,
-  }));
+  return nodes(LocalGraphChecks({ctx: {rest: async (...args) => {
+    calls.push(args);
+    return {permissions: [
+      {permission: 'Mail.Send', status: 'granted', operations: ['outlook.send']},
+      {permission: 'Sites.Read.All', status: 'not_granted', operations: ['sharepoint.list_sites']},
+      {permission: 'Tasks.Read.All', status: 'unknown', operations: ['todo.list_task_lists']},
+    ]};
+  }}}));
 };
 const graphPanel = probe();
-assert(graphPanel.some(node => node.children === 'outlook.send (write): Mail.Send'));
-assert(graphPanel.some(node => node.type === 'option' && node.value === 'outlook.send'));
-assert(graphPanel.some(node => String(node.children).includes('Writes are not tested')));
-assert(!graphPanel.find(node => node.type === 'option' && node.value === 'teams.send_messages'));
-assert.equal(graphPanel.find(node => node.children === 'Check directory grants').disabled, false);
-assert(GRAPH_CHECK_STATUS.grant_missing.includes('does not prove inability'));
-assert(GRAPH_CHECK_STATUS.grant_unknown.includes('incomplete'));
+const button = graphPanel.find(node => node.children === 'Test Microsoft Graph access');
+assert(button && !button.disabled);
+assert.deepEqual(graphPanel.map(node => node.type), ['div', Button]);
 assert.deepEqual(calls, []);
-graphPanel.find(node => node.children === 'Check directory grants').onClick().then(() => {
-  assert.deepEqual(calls, [['/graph-access', {method: 'POST', body: {operation: 'outlook.send'}, timeoutMs: 60000}]]);
-  assert(probe().some(node => node.role === 'status' && node.children.includes('Grant found')));
+button.onClick().then(() => {
+  assert.deepEqual(calls, [['/graph-access', {method: 'POST', body: {}, timeoutMs: 60000}]]);
+  const after = probe();
+  assert(after.some(node => node.type === 'table'));
+  const cells = after.filter(node => node.type === 'td').map(node => node.children);
+  assert.deepEqual([cells[0].role, cells[0]['aria-label'], cells[0].children, cells[0].style.color],
+    ['img', 'Granted', '✓', 'var(--ui-success)']);
+  assert.deepEqual([cells[2].role, cells[2]['aria-label'], cells[2].children, cells[2].style.color],
+    ['img', 'Not granted', '✕', 'var(--destructive)']);
+  assert.equal(cells[4], 'Unknown');
 }).catch(error => { console.error(error); process.exitCode = 1; });
 """
     result = subprocess.run(["node", "-"], input=script, capture_output=True, text=True, check=False)
@@ -275,7 +273,7 @@ def test_preflight_details_do_not_leak_identifiers_exceptions_or_claim_remote_ac
     ):
         assert forbidden.lower() not in details.lower()
     assert "remote_verification" not in details
-    assert "not verified here" in source
+    assert "does not contact Microsoft or verify tenant access" in source
 
 
 def test_desktop_plugin_parses_without_node_dependencies():

@@ -3,7 +3,7 @@ import { useEffect, useRef, useState } from "react";
 import { jsx } from "react/jsx-runtime";
 
 const STORAGE_KEY = "microsoft365.desktop-draft";
-const STEPS = ["Features", "Access mode", "Identity", "Local readiness", "Review"];
+const STEPS = ["Features", "Access mode", "Identity", "Authorisation Check", "Review"];
 const INITIAL_DRAFT = { step: 0, mode: "application", selected: [] };
 const MAX_SELECTED_OPERATIONS = 64;
 
@@ -296,64 +296,60 @@ function CapabilitySelection({ item, mode, selected, onToggle }) {
   });
 }
 
-const GRAPH_CHECK_STATUS = {
-  grant_found: "Grant found for all named registry permissions. Effective access is not verified.",
-  grant_missing: "Grant missing for one or more named registry permissions. This does not prove inability to act.",
-  grant_unknown: "Grant unknown: directory evidence was denied, invalid, unavailable, or incomplete.",
-  unavailable: "Grant unknown: this diagnostic is unavailable for this mode or operation. Delegated credentials cannot safely request diagnostic scopes here.",
-};
+const GRAPH_CHECK_STATUS = { granted: "Granted", not_granted: "Not granted", unknown: "Unknown" };
 
-function LocalGraphChecks({ ctx, preflight, capabilities }) {
-  const [picked, setPicked] = useState("");
+function LocalGraphChecks({ ctx }) {
+  const [results, setResults] = useState(null);
   const [message, setMessage] = useState("");
   const [running, setRunning] = useState(false);
-  const operations = Array.isArray(capabilities?.operations)
-    ? Object.fromEntries(capabilities.operations.map((row) => [row.key || `${row.service}.${row.operation}`, { ...row, executable: row.status?.executable === true }]))
-    : (isRecord(preflight.operation_status) ? preflight.operation_status : {});
-  const keys = Object.keys(operations).sort();
-  const eligible = keys.filter((key) => operations[key]?.executable === true);
-  const selected = eligible.includes(picked) ? picked : eligible[0];
+  const inFlight = useRef(false);
 
   const test = async () => {
-    if (!selected || running) return;
+    if (inFlight.current) return;
+    inFlight.current = true;
     setRunning(true);
+    setResults(null);
     setMessage("");
     const profile = host.state?.profile?.get?.();
     try {
-      const result = await ctx.rest("/graph-access", {
-        method: "POST", body: { operation: selected }, timeoutMs: 60000,
-      });
+      const result = await ctx.rest("/graph-access", { method: "POST", body: {}, timeoutMs: 60000 });
       if (host.state?.profile?.get?.() !== profile) return;
-      if (result?.operation !== selected || !Object.hasOwn(GRAPH_CHECK_STATUS, result.status)) {
+      if (!Array.isArray(result?.permissions) || !result.permissions.every((row) =>
+        typeof row?.permission === "string" && Object.hasOwn(GRAPH_CHECK_STATUS, row.status)
+        && Array.isArray(row.operations) && row.operations.every((key) => typeof key === "string"))) {
         throw new Error("Invalid Graph access check response.");
       }
-      setMessage(`${selected}: ${GRAPH_CHECK_STATUS[result.status]}`);
+      setResults({ profile, rows: result.permissions });
     } catch {
-      if (host.state?.profile?.get?.() === profile) setMessage("Graph check unavailable. If the plugin was just updated, restart the backend and retry.");
+      if (host.state?.profile?.get?.() === profile) setMessage("Could not check Graph permissions. No grants were verified.");
     } finally {
+      inFlight.current = false;
       setRunning(false);
     }
   };
 
+  const rows = results && results.profile === host.state?.profile?.get?.() ? results.rows : null;
+  const cell = { padding: "8px", textAlign: "left", borderBottom: "1px solid var(--ui-stroke-secondary)" };
   return jsx("div", { children: [
-    jsx("details", { open: true, children: [
-      jsx("summary", { children: "Graph permissions for supported operations" }),
-      jsx("p", { children: "These are the plugin’s declared permissions for the configured access mode, not a record of grants in Entra." }),
-      keys.length ? jsx("ul", { style: { maxHeight: "14rem", overflowY: "auto" }, children: keys.map((key) => {
-        const row = operations[key];
-        const permissions = Array.isArray(row?.permissions) ? row.permissions.map((item) => safeText(item, "")).filter(Boolean) : [];
-        return jsx("li", { children: `${safeText(key)}${row?.write ? " (write)" : ""}: ${permissions.join(", ") || "No Graph permission declared"}` }, key);
-      }) }) : jsx("p", { children: "No supported operations to list." }),
-    ] }),
-    jsx("h3", { children: "Microsoft Graph directory grants" }),
-    jsx("p", { children: "Checks named directory grants for supported operations, including disabled operations. Writes are not tested. No target access or effective authorization is verified; alternative grants are not evaluated." }),
-    eligible.length ? jsx("label", { children: ["Operation to check ", jsx("select", {
-      value: selected, disabled: running,
-      onChange: (event) => { setPicked(event.target.value); setMessage(""); },
-      children: eligible.map((key) => jsx("option", { value: key, children: key }, key)),
-    })] }) : jsx("p", { children: "No supported operation is available to check." }),
-    jsx(Button, { onClick: test, disabled: running || !selected, children: running ? "Checking…" : "Check directory grants" }),
-    message ? jsx("p", { role: "status", children: message }) : null,
+    jsx(Button, { onClick: test, disabled: running, children: running ? "Checking…" : "Test Microsoft Graph access" }),
+    message ? jsx("p", { role: "alert", children: message }) : null,
+    rows?.length ? jsx("div", { style: { overflowX: "auto", marginTop: "16px" }, children: [
+      jsx("p", { role: "status", children: "These are exact directory grants for saved capabilities. Alternative permissions and effective access are not evaluated. No workload actions were run." }),
+      rows.some((row) => row.status === "unknown") ? jsx("p", { children: "Unknown means the grant could not be verified, not that it is absent." }) : null,
+      jsx("table", { style: { width: "100%", borderCollapse: "collapse" }, children: [
+        jsx("thead", { children: jsx("tr", { children: ["Microsoft Graph permission", "Grant status", "Required by"].map((label) =>
+          jsx("th", { scope: "col", style: cell, children: label }, label)) }) }),
+        jsx("tbody", { children: rows.map((row) => jsx("tr", { children: [
+          jsx("th", { scope: "row", style: cell, children: row.permission }),
+          jsx("td", { style: cell, children: row.status === "unknown" ? GRAPH_CHECK_STATUS.unknown : jsx("span", {
+            role: "img", "aria-label": GRAPH_CHECK_STATUS[row.status], title: GRAPH_CHECK_STATUS[row.status],
+            style: { color: row.status === "granted" ? "var(--ui-success)" : "var(--destructive)", fontWeight: 700 },
+            children: row.status === "granted" ? "✓" : "✕",
+          }) }),
+          jsx("td", { style: cell, children: row.operations.join(", ") }),
+        ] }, row.permission)) }),
+      ] }),
+    ] }) : rows ? jsx("p", { role: "status", children: "No Graph permissions are declared for the saved capabilities in this mode." }) : null,
   ] });
 }
 
@@ -424,8 +420,9 @@ function Microsoft365Page({ ctx }) {
   const progressionState = { mode: draft.mode, capabilities, configuration, preflight };
   const canAdvance = canAdvanceFromStep(draft.step, progressionState);
   const onReview = draft.step === STEPS.length - 1;
-  const canContinue = onReview ? canAdvanceFromStep(STEPS.length - 2, progressionState) : canAdvance;
-  const blockedMessage = blockedStepMessage(Math.min(draft.step, STEPS.length - 2), progressionState);
+  const onAuthorisation = draft.step === 3;
+  const canContinue = onAuthorisation || (onReview ? canAdvanceFromStep(STEPS.length - 2, progressionState) : canAdvance);
+  const blockedMessage = onAuthorisation ? "" : blockedStepMessage(Math.min(draft.step, STEPS.length - 2), progressionState);
   const next = () => {
     if (!canContinue) return;
     if (onReview) setReviewComplete(true);
@@ -509,19 +506,11 @@ function Microsoft365Page({ ctx }) {
         capabilitiesMessage ? jsx("p", { role: "status", "aria-live": "polite", style: textStyle("13px", "var(--ui-text-secondary)"), children: capabilitiesMessage }) : null,
       ] }),
     ] }) : null,
-    draft.step === 3 ? jsx(Section, { title: "Local readiness", children: jsx("div", { style: { padding: "16px", border: "1px solid var(--ui-stroke-secondary)", borderRadius: "10px" }, children: [
-      jsx("strong", { children: "Local environment" }),
-      jsx("p", { style: textStyle("13px", "var(--ui-text-secondary)"), children: "This check does not contact Microsoft or verify a tenant." }),
-      jsx(QueryMessage, { query: preflight, loading: "Running preflight…", error: "Could not run preflight." }),
-      preflightData ? jsx("div", { children: [
-        jsx("p", { style: textStyle("13px", "var(--ui-text-secondary)"), children: preflightData.locally_ready ? "Ready for local review." : "Local review is blocked until the dashboard-reported requirements are resolved." }),
-        jsx(Badge, { children: `Remote status reported by the dashboard (not verified here): ${preflightData.remote_verification}` }),
-        jsx(PreflightDetails, { data: preflightData }),
-        jsx(LocalGraphChecks, { ctx, preflight: preflightData, capabilities: capabilities.data }),
-      ] }) : null,
-    ] }) }) : null,
+    onAuthorisation ? jsx(Section, { title: "Authorisation Check", children: jsx(LocalGraphChecks, { ctx }) }) : null,
     onReview ? jsx(Section, { title: "Review", children: [
       jsx("p", { children: "This review checks saved local settings only. It does not contact Microsoft or verify tenant access." }),
+      jsx(QueryMessage, { query: preflight, loading: "Running preflight…", error: "Could not run preflight." }),
+      preflightData ? jsx(PreflightDetails, { data: preflightData }) : null,
       draftDirty ? jsx("p", { children: "Capability edits are unsaved. Return to Features to save them." }) : null,
       reviewComplete && canContinue ? jsx("p", { role: "status", children: "Local review complete." }) : null,
     ] }) : null,

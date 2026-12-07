@@ -191,9 +191,12 @@ MIT
 
 ### Desktop directory grant diagnostic
 
-`POST /graph-access` accepts only a registry operation key (`{"operation": "outlook.send"}`).
-It checks directory metadata for supported Application operations, including writes and
-operations not locally enabled. It never dispatches a workload operation, checks a target,
+In **Authorisation Check**, click **Test Microsoft Graph access** to check the permissions
+required by the saved capabilities. `POST /graph-access` with `{}` checks the saved selection
+and returns a `permissions` array with one row per distinct declared permission. Each row
+contains `permission`, `status`, and the `operations` that require it. The source API also
+accepts a single registry operation key (`{"operation": "outlook.send"}`) for callers that
+need a per-operation directory check. Neither directory check dispatches workload operations,
 changes capability flags, or bypasses runtime approvals. Local preflight remains offline.
 
 The diagnostic uses the existing Application credential and its Graph `.default` scope.
@@ -204,21 +207,21 @@ diagnostic rights, separate from the workload permissions named in the registry.
 No scopes or permissions are added by the diagnostic.
 
 Microsoft Graph is resolved by app ID `00000003-0000-0000-c000-000000000000`.
-Assignments are filtered and checked against its tenant resource object ID and the
-configured application's service principal. Only enabled Application app roles map to
+Assignments are read from the configured application's service principal and matched
+locally against the Microsoft Graph resource object ID. Only enabled Application app roles map to
 registry permission values; all declared names must match, without inferring broader or
 alternative permissions. Each collection is bounded to 10 pages and 1,000 items. Continuations
 must retain the exact collection path, Graph origin, filter, selection and page size; only
 pagination cursors may be added. Incomplete or refused continuations remain unknown.
 
-Desktop reports **Grant found**, **Grant missing**, or **Grant unknown**. Missing means a
-complete directory lookup did not find all mapped named grants; it does not prove inability
-to act. Unknown includes insufficient diagnostic rights, authentication failures, invalid
+Desktop reports **Granted**, **Not granted**, or **Unknown**. **Not granted** means a
+complete directory lookup did not find that exact mapped role assignment; it does not prove
+inability to act. **Unknown** includes insufficient diagnostic rights, authentication failures, invalid
 identities, unmapped permissions and incomplete evidence. No identities, directory payloads
 or exception details are returned. Named grants do not establish effective authorization,
 access to a particular target, or the absence of alternative grants. **Writes are not tested.**
 
-Delegated diagnostics return unavailable (shown as Grant unknown). Existing delegated
+Delegated permissions are reported as **Unknown**. Existing delegated
 credentials derive scopes from locally selected workloads and may initiate device-code
 sign-in. This diagnostic does not expand those scopes or use the configured mailbox as the
 signed-in identity. It does not inspect tokens or evaluate delegated consent grants.

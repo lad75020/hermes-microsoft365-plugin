@@ -242,6 +242,16 @@ if router is not None:
             body = await request.json()
         except ValueError:
             return _error(400, "invalid Graph access check")
+        if body == {}:
+            settings, errors = _settings_from_config()
+            if settings is None or errors:
+                return _error(400, "invalid configuration")
+            try:
+                diagnostic = import_module(f"{_package}.directory_grants")
+                rows = await run_in_threadpool(diagnostic.check_configured_grants, settings)
+            except Exception:
+                return _error(503, "Graph directory check unavailable")
+            return {"permissions": rows}
         if not isinstance(body, dict) or set(body) != {"operation"}:
             return _error(400, "invalid Graph access check")
         key = body["operation"]

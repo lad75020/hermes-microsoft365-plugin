@@ -30,6 +30,22 @@ def test_graph_access_checks_disabled_reads_and_writes_without_dispatch(client, 
     assert client.post("/graph-access", json={"operation": "unknown"}).status_code == 400
 
 
+def test_graph_access_batch_uses_saved_settings_without_workload_dispatch(client, monkeypatch):
+    from microsoft365 import directory_grants
+
+    settings = plugin_api.Settings(capabilities={"outlook": {"send": True}})
+    monkeypatch.setattr(plugin_api, "_settings_from_config", lambda: (settings, []))
+    monkeypatch.setattr(registration, "service_tool_handler", lambda *a, **k: pytest.fail("workload dispatch"))
+    calls = []
+    expected = [{"permission": "Mail.Send", "status": "granted", "operations": ["outlook.send"]}]
+    monkeypatch.setattr(directory_grants, "check_configured_grants", lambda settings: calls.append(settings) or expected)
+    assert client.post("/graph-access", json={"operations": []}).status_code == 400
+    response = client.post("/graph-access", json={})
+    assert response.status_code == 200
+    assert response.json() == {"permissions": expected}
+    assert calls == [settings]
+
+
 def test_configuration_is_sanitized(client):
     plugin_api.load_config = lambda: {"plugins": {"entries": {"microsoft365": {"settings": {
         "tenant_id": "tenant-sentinel", "client_id": "client-sentinel", "user_id": "user-sentinel",
