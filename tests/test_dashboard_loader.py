@@ -26,7 +26,7 @@ def test_manifest_api_loads_as_top_level_module(monkeypatch):
     assert module is not None
     assert module.router is not None
     assert {route.path for route in module.router.routes} == {
-        "/configuration", "/configuration/capabilities", "/capabilities", "/preflight"
+        "/configuration", "/configuration/capabilities", "/capabilities", "/preflight", "/graph-access"
     }
 
 

@@ -125,6 +125,90 @@ def test_capabilities_load_from_configuration_and_save_through_scoped_api():
     assert "ctx.storage.set(key, { step: draft.step, mode:" not in source
 
 
+def test_continue_displays_next_step_and_completes_local_review():
+    source = PLUGIN.read_text(encoding="utf-8")
+    script = """
+const assert = require('node:assert/strict');
+const jsx = (type, props) => ({type, ...props});
+const Badge = 'badge', Button = 'button';
+const host = {state: {}};
+const state = [];
+let cursor = 0;
+const useEffect = () => {};
+const useRef = (initial) => useState({current: initial})[0];
+function useState(initial) {
+  const index = cursor++;
+  if (!(index in state)) state[index] = initial;
+  return [state[index], (value) => {
+    state[index] = typeof value === 'function' ? value(state[index]) : value;
+  }];
+}
+const fixtures = {
+  '/configuration': {authentication_mode: 'application', capabilities: {}, tenant_id_configured: true},
+  '/capabilities': {authentication_mode: 'application', operations: [
+    {service: 'outlook', operation: 'search', permissions: [], status: {executable: true}},
+  ]},
+  '/preflight': {locally_ready: false},
+};
+const useQuery = ({queryKey}) => ({data: fixtures[queryKey.at(-1)]});
+""" + source[source.index("const STORAGE_KEY"):source.index("export default")] + """
+const ctx = {rest: () => assert.fail('Navigation must not send a request')};
+const render = () => { cursor = 0; return Microsoft365Page({ctx}); };
+function nodes(tree) {
+  if (Array.isArray(tree)) return tree.flatMap(nodes);
+  if (tree && typeof tree === 'object') return [tree, ...nodes(tree.children)];
+  return [];
+}
+const control = (label) => nodes(render()).find(node => node.type === Button && node.children === label);
+const sections = () => nodes(render()).filter(node => node.type === Section).map(node => node.title);
+function click(label) {
+  const button = control(label);
+  assert(button && !button.disabled, `${label} must be enabled`);
+  button.onClick();
+}
+click('Continue');
+assert.deepEqual(sections(), ['Access mode'], 'Continue must replace the Features panel');
+click('Previous');
+assert(sections().includes('Available capabilities'));
+click('Continue');
+click('Continue');
+assert.deepEqual(sections(), ['Identity']);
+click('Continue');
+assert.deepEqual(sections(), ['Local readiness']);
+assert(nodes(render()).some(node => node.type === LocalGraphChecks));
+assert.equal(control('Continue').disabled, true);
+fixtures['/preflight'].locally_ready = true;
+click('Continue');
+assert.deepEqual(sections(), ['Review']);
+click('Complete local review');
+assert(nodes(render()).some(node => node.role === 'status' && node.children === 'Local review complete.'));
+
+state.length = 0;
+const calls = [];
+const probe = () => {
+  cursor = 0;
+  return nodes(LocalGraphChecks({
+    ctx: {rest: async (...args) => { calls.push(args); return {operation: 'sharepoint.list_sites', status: 'passed'}; }},
+    preflight: {locally_ready: true, authentication_mode: 'application', operation_status: {
+      'sharepoint.list_sites': {executable: true, write: false, permissions: ['Sites.Read.All']},
+      'outlook.send': {executable: true, write: true, permissions: ['Mail.Send']},
+    }},
+    hasConfiguredUser: false,
+  }));
+};
+const graphPanel = probe();
+assert(graphPanel.some(node => node.children === 'outlook.send (write): Mail.Send'));
+assert(!graphPanel.some(node => node.type === 'option' && node.value === 'outlook.send'));
+assert.deepEqual(calls, []);
+graphPanel.find(node => node.children === 'Test Microsoft Graph access').onClick().then(() => {
+  assert.deepEqual(calls, [['/graph-access', {method: 'POST', body: {operation: 'sharepoint.list_sites'}, timeoutMs: 60000}]]);
+  assert(probe().some(node => node.role === 'status' && node.children.includes('Read passed')));
+}).catch(error => { console.error(error); process.exitCode = 1; });
+"""
+    result = subprocess.run(["node", "-"], input=script, capture_output=True, text=True, check=False)
+    assert result.returncode == 0, result.stderr
+
+
 def test_capability_save_uses_configured_selection_and_disables_unsupported_operations():
     source = PLUGIN.read_text(encoding="utf-8")
     helpers = source[source.index("function stableOperationId"):source.index("function safeText")]
@@ -174,7 +258,7 @@ def test_preflight_renders_bounded_local_diagnostic_details_and_ready_state():
 
 def test_preflight_details_do_not_leak_identifiers_exceptions_or_claim_remote_access():
     source = PLUGIN.read_text(encoding="utf-8")
-    details = source[source.index("function sanitizePreflightItems"):source.index("function Microsoft365Page")]
+    details = source[source.index("function sanitizePreflightItems"):source.index("const GRAPH_CHECKS")]
     for forbidden in (
         "tenant_id", "client_id", "user_id", "access_token", "client_secret",
         "exception", "stack", "OAuth", "Graph", "tenant access",
@@ -209,7 +293,7 @@ def test_capability_catalog_renders_bounded_accessible_local_selection():
 
 def test_capability_selection_never_persists_raw_identifiers_and_labels_writes():
     source = PLUGIN.read_text(encoding="utf-8")
-    helper = source[source.index("function stableOperationId"):source.index("function Microsoft365Page")]
+    helper = source[source.index("function stableOperationId"):source.index("const GRAPH_CHECKS")]
     for forbidden in ("tenant_id", "client_id", "user_id", "access_token", "client_secret", "OAuth", "Graph"):
         assert forbidden.lower() not in helper.lower()
     assert "row.write" in helper

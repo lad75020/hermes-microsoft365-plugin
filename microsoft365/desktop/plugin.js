@@ -1,9 +1,9 @@
 import { Badge, Button, ROUTES_AREA, SIDEBAR_NAV_AREA, PALETTE_AREA, host, useQuery } from "@hermes/plugin-sdk";
-import { useEffect, useState } from "react";
+import { useEffect, useRef, useState } from "react";
 import { jsx } from "react/jsx-runtime";
 
 const STORAGE_KEY = "microsoft365.desktop-draft";
-const STEPS = ["Features", "Access mode", "Identity", "Permissions", "Review"];
+const STEPS = ["Features", "Access mode", "Identity", "Local readiness", "Review"];
 const INITIAL_DRAFT = { step: 0, mode: "application", selected: [] };
 const MAX_SELECTED_OPERATIONS = 64;
 
@@ -296,6 +296,69 @@ function CapabilitySelection({ item, mode, selected, onToggle }) {
   });
 }
 
+const GRAPH_CHECKS = ["sharepoint.list_sites", "teams.list_teams", "todo.list_task_lists"];
+const GRAPH_CHECK_STATUS = {
+  passed: "Read passed for this operation and target.",
+  permission_denied: "Microsoft Graph denied this read.",
+  authentication_required: "Could not authenticate to Microsoft Graph.",
+  unavailable: "This check is not available with the saved settings.",
+  failed: "Could not verify this read. No access was confirmed.",
+};
+
+function LocalGraphChecks({ ctx, preflight, hasConfiguredUser }) {
+  const [picked, setPicked] = useState("");
+  const [message, setMessage] = useState("");
+  const [running, setRunning] = useState(false);
+  const operations = isRecord(preflight.operation_status) ? preflight.operation_status : {};
+  const keys = Object.keys(operations).sort();
+  const eligible = GRAPH_CHECKS.filter((key) => preflight.authentication_mode === "application"
+    && operations[key]?.executable === true && operations[key]?.write === false
+    && (key === "sharepoint.list_sites" || hasConfiguredUser));
+  const selected = eligible.includes(picked) ? picked : eligible[0];
+
+  const test = async () => {
+    if (!selected || running) return;
+    setRunning(true);
+    setMessage("");
+    const profile = host.state?.profile?.get?.();
+    try {
+      const result = await ctx.rest("/graph-access", {
+        method: "POST", body: { operation: selected }, timeoutMs: 60000,
+      });
+      if (host.state?.profile?.get?.() !== profile) return;
+      if (result?.operation !== selected || !Object.hasOwn(GRAPH_CHECK_STATUS, result.status)) {
+        throw new Error("Invalid Graph access check response.");
+      }
+      setMessage(`${selected}: ${GRAPH_CHECK_STATUS[result.status]}`);
+    } catch {
+      if (host.state?.profile?.get?.() === profile) setMessage("Graph check unavailable. If the plugin was just updated, restart the backend and retry.");
+    } finally {
+      setRunning(false);
+    }
+  };
+
+  return jsx("div", { children: [
+    jsx("details", { open: true, children: [
+      jsx("summary", { children: "Graph permissions for saved operations" }),
+      jsx("p", { children: "These are the plugin’s declared permissions for the configured access mode, not a record of grants in Entra." }),
+      keys.length ? jsx("ul", { style: { maxHeight: "14rem", overflowY: "auto" }, children: keys.map((key) => {
+        const row = operations[key];
+        const permissions = Array.isArray(row?.permissions) ? row.permissions.map((item) => safeText(item, "")).filter(Boolean) : [];
+        return jsx("li", { children: `${safeText(key)}${row?.write ? " (write)" : ""}: ${permissions.join(", ") || "No Graph permission declared"}` }, key);
+      }) }) : jsx("p", { children: "No saved operations to list." }),
+    ] }),
+    jsx("h3", { children: "Microsoft Graph access test" }),
+    jsx("p", { children: "Runs one supported, enabled read in Application mode. It returns a status only and does not verify writes or other operations." }),
+    eligible.length ? jsx("label", { children: ["Read to test ", jsx("select", {
+      value: selected, disabled: running,
+      onChange: (event) => { setPicked(event.target.value); setMessage(""); },
+      children: eligible.map((key) => jsx("option", { value: key, children: key }, key)),
+    })] }) : jsx("p", { children: "No supported read check is available with the saved settings." }),
+    jsx(Button, { onClick: test, disabled: running || !selected || !preflight.locally_ready, children: running ? "Testing…" : "Test Microsoft Graph access" }),
+    message ? jsx("p", { role: "status", children: message }) : null,
+  ] });
+}
+
 function Microsoft365Page({ ctx }) {
   const [draft, setDraft] = useState(INITIAL_DRAFT);
   const [loaded, setLoaded] = useState(false);
@@ -303,6 +366,9 @@ function Microsoft365Page({ ctx }) {
   const [draftDirty, setDraftDirty] = useState(false);
   const [savingCapabilities, setSavingCapabilities] = useState(false);
   const [capabilitiesMessage, setCapabilitiesMessage] = useState("");
+  const [reviewComplete, setReviewComplete] = useState(false);
+  const currentStepButton = useRef(null);
+  const lastStep = useRef(draft.step);
   const key = storageName();
   const configuration = useDashboardQuery(ctx, "/configuration", isConfigurationResponse);
   const capabilities = useDashboardQuery(ctx, "/capabilities", isCapabilitiesResponse);
@@ -334,6 +400,14 @@ function Microsoft365Page({ ctx }) {
   }, [capabilities.data, configuration.data, configurationHydrated, loaded]);
 
   const update = (patch) => setDraft((current) => ({ ...current, ...patch }));
+  const goToStep = (step) => {
+    setReviewComplete(false);
+    update({ step });
+  };
+  useEffect(() => {
+    if (lastStep.current !== draft.step) currentStepButton.current?.focus();
+    lastStep.current = draft.step;
+  }, [draft.step]);
   const toggleSelection = (id) => {
     setDraft((current) => ({ ...current, selected: boundedSelected(current.selected.includes(id)
       ? current.selected.filter((item) => item !== id)
@@ -341,8 +415,7 @@ function Microsoft365Page({ ctx }) {
     setDraftDirty(true);
     setCapabilitiesMessage("");
   };
-  const next = () => update({ step: Math.min(STEPS.length - 1, draft.step + 1) });
-  const previous = () => update({ step: Math.max(0, draft.step - 1) });
+  const previous = () => goToStep(Math.max(0, draft.step - 1));
   const capabilityRows = capabilities.data ? capabilities.data.operations : [];
   const capabilityGroups = groupCapabilities(capabilityRows);
   const selectedCount = capabilityRows.filter((item) =>
@@ -352,7 +425,14 @@ function Microsoft365Page({ ctx }) {
   const preflightData = preflight.data;
   const progressionState = { mode: draft.mode, capabilities, configuration, preflight };
   const canAdvance = canAdvanceFromStep(draft.step, progressionState);
-  const blockedMessage = blockedStepMessage(draft.step, progressionState);
+  const onReview = draft.step === STEPS.length - 1;
+  const canContinue = onReview ? canAdvanceFromStep(STEPS.length - 2, progressionState) : canAdvance;
+  const blockedMessage = blockedStepMessage(Math.min(draft.step, STEPS.length - 2), progressionState);
+  const next = () => {
+    if (!canContinue) return;
+    if (onReview) setReviewComplete(true);
+    else goToStep(draft.step + 1);
+  };
 
   const saveCapabilities = async () => {
     if (!capabilities.data || !configurationHydrated) {
@@ -390,21 +470,31 @@ function Microsoft365Page({ ctx }) {
       jsx("p", { style: textStyle("14px", "var(--ui-text-secondary)"), children: "Local, secure setup for reviewing capabilities before any integration." }),
     ] }),
     jsx("nav", { "aria-label": "Configuration steps", style: { display: "flex", gap: "8px", marginTop: "28px", flexWrap: "wrap" }, children: STEPS.map((label, index) => jsx("button", {
-      key: label, type: "button", disabled: index > draft.step, onClick: () => update({ step: index }), "aria-current": index === draft.step ? "step" : undefined,
+      key: label, type: "button", disabled: index > draft.step, onClick: () => goToStep(index), "aria-current": index === draft.step ? "step" : undefined,
+      ref: index === draft.step ? currentStepButton : undefined,
       style: { padding: "8px 10px", border: 0, borderBottom: `2px solid ${index === draft.step ? "var(--ui-accent)" : "var(--ui-stroke-secondary)"}`, background: "transparent", color: index === draft.step ? "var(--ui-text-primary)" : "var(--ui-text-secondary)" },
       children: `${index + 1}. ${label}`,
     })) }),
-    jsx(Section, { title: "Overview", children: jsx("div", { style: { padding: "18px", border: "1px solid var(--ui-stroke-secondary)", borderRadius: "10px" }, children: [
+    draft.step === 0 ? jsx(Section, { title: "Overview", children: jsx("div", { style: { padding: "18px", border: "1px solid var(--ui-stroke-secondary)", borderRadius: "10px" }, children: [
       jsx("strong", { children: "First use" }),
-      jsx("p", { style: textStyle("14px", "var(--ui-text-secondary)"), children: "Choose a mode and review the catalog. The controls below only update this local draft." }),
+      jsx("p", { style: textStyle("14px", "var(--ui-text-secondary)"), children: "Review the catalog and use Save capabilities to apply any changes." }),
       jsx(QueryMessage, { query: configuration, loading: "Loading configuration…", error: "Could not load configuration." }),
       configuredMode ? jsx(Badge, { children: `Configured mode: ${configuredMode}` }) : null,
-    ] }) }),
-    jsx(Section, { title: "Access mode", children: [
+    ] }) }) : null,
+    draft.step === 1 ? jsx(Section, { title: "Access mode", children: [
       jsx(Card, { title: "Managed application (Application)", description: "The application acts according to configuration managed by your tenant.", selected: draft.mode === "application", onClick: () => update({ mode: "application" }), children: jsx("span", { style: textStyle("12px", "var(--ui-text-tertiary)"), children: "Available for local review" }) }),
       jsx(Card, { title: "Microsoft account (Delegated)", description: "Hermes would act on behalf of the signed-in person, respecting their own access.", disabled: true, selected: false, children: jsx("span", { style: textStyle("12px", "var(--ui-text-tertiary)"), children: "Unavailable in this initial version" }) }),
-    ] }),
-    jsx(Section, { title: "Available capabilities", children: [
+    ] }) : null,
+    draft.step === 2 ? jsx(Section, { title: "Identity", children: [
+      jsx(QueryMessage, { query: configuration, loading: "Loading configuration…", error: "Could not load configuration." }),
+      configuration.data ? jsx("ul", { children: [
+        jsx("li", { children: `Tenant ID: ${configuration.data.tenant_id_configured ? "Configured" : "Not configured"}` }),
+        jsx("li", { children: `Client ID: ${configuration.data.client_id_configured ? "Configured" : "Not configured"}` }),
+        jsx("li", { children: `User ID: ${configuration.data.user_id_configured ? "Configured" : "Not configured"}` }),
+      ] }) : null,
+      jsx("p", { children: "Manage identity settings in Settings → Plugins → Microsoft 365." }),
+    ] }) : null,
+    draft.step === 0 ? jsx(Section, { title: "Available capabilities", children: [
       jsx(QueryMessage, { query: capabilities, loading: "Loading capabilities…", error: "Could not load capabilities.", empty: "No capabilities were published by the dashboard." }),
       capabilityRows.length ? jsx("p", { role: "status", "aria-live": "polite", style: textStyle("13px", "var(--ui-text-secondary)"), children: `${selectedCount} operation(s) selected out of ${capabilityRows.length}. Operations unavailable in this authentication mode are visible but disabled. Selected writes still require host approval.` }) : null,
       capabilityGroups.length ? jsx("div", { style: { display: "grid", gridTemplateColumns: "repeat(auto-fit, minmax(230px, 1fr))", gap: "12px" }, children: capabilityGroups.map((group) => jsx("div", { key: group.service, style: { padding: "14px", border: "1px solid var(--ui-stroke-secondary)", borderRadius: "8px" }, children: [
@@ -420,8 +510,8 @@ function Microsoft365Page({ ctx }) {
         draftDirty ? jsx("p", { style: textStyle("12px", "var(--ui-text-secondary)"), children: "Unsaved capability changes" }) : null,
         capabilitiesMessage ? jsx("p", { role: "status", "aria-live": "polite", style: textStyle("13px", "var(--ui-text-secondary)"), children: capabilitiesMessage }) : null,
       ] }),
-    ] }),
-    jsx(Section, { title: "Local preflight", children: jsx("div", { style: { padding: "16px", border: "1px solid var(--ui-stroke-secondary)", borderRadius: "10px" }, children: [
+    ] }) : null,
+    draft.step === 3 ? jsx(Section, { title: "Local readiness", children: jsx("div", { style: { padding: "16px", border: "1px solid var(--ui-stroke-secondary)", borderRadius: "10px" }, children: [
       jsx("strong", { children: "Local environment" }),
       jsx("p", { style: textStyle("13px", "var(--ui-text-secondary)"), children: "This check does not contact Microsoft or verify a tenant." }),
       jsx(QueryMessage, { query: preflight, loading: "Running preflight…", error: "Could not run preflight." }),
@@ -429,12 +519,18 @@ function Microsoft365Page({ ctx }) {
         jsx("p", { style: textStyle("13px", "var(--ui-text-secondary)"), children: preflightData.locally_ready ? "Ready for local review." : "Local review is blocked until the dashboard-reported requirements are resolved." }),
         jsx(Badge, { children: `Remote status reported by the dashboard (not verified here): ${preflightData.remote_verification}` }),
         jsx(PreflightDetails, { data: preflightData }),
+        jsx(LocalGraphChecks, { ctx, preflight: preflightData, hasConfiguredUser: configuration.data?.user_id_configured === true }),
       ] }) : null,
-    ] }) }),
+    ] }) }) : null,
+    onReview ? jsx(Section, { title: "Review", children: [
+      jsx("p", { children: "This review checks saved local settings only. It does not contact Microsoft or verify tenant access." }),
+      draftDirty ? jsx("p", { children: "Capability edits are unsaved. Return to Features to save them." }) : null,
+      reviewComplete && canContinue ? jsx("p", { role: "status", children: "Local review complete." }) : null,
+    ] }) : null,
     blockedMessage ? jsx("p", { role: "alert", "aria-live": "polite", style: { ...textStyle("13px", "var(--ui-text-secondary)"), marginTop: "18px" }, children: blockedMessage }) : null,
     jsx("footer", { style: { display: "flex", justifyContent: "space-between", marginTop: "28px" }, children: [
       jsx(Button, { onClick: previous, disabled: draft.step === 0, children: "Previous" }),
-      jsx(Button, { onClick: next, disabled: draft.step < STEPS.length - 1 && !canAdvance, children: draft.step === STEPS.length - 1 ? "Complete local review" : "Continue" }),
+      jsx(Button, { onClick: next, disabled: !canContinue || (onReview && reviewComplete), children: onReview ? "Complete local review" : "Continue" }),
     ] }),
   ] });
 }
