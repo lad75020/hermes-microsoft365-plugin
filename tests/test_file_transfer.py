@@ -587,7 +587,7 @@ def test_upload_rejects_an_oversized_encoded_payload_before_decoding(graph_clien
     assert seam.calls == []
 
 
-def test_upload_over_the_limit_but_within_the_encoded_bound_is_caught_after_decoding(graph_client):
+def test_upload_over_the_limit_but_within_the_encoded_bound_is_refused(graph_client):
     payload = b"x" * (LIMIT + 1)
     encoded = b64(payload)
     # The encoded gate cannot see this one: the bound is not a proof of the decoded size.

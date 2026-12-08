@@ -2,6 +2,7 @@ import json
 from pathlib import Path
 
 import pytest
+from fastapi import HTTPException, Request
 from fastapi.testclient import TestClient
 
 from microsoft365.contract import OPERATION_REGISTRY, OPERATIONS
@@ -9,11 +10,46 @@ from microsoft365.dashboard import plugin_api
 from microsoft365 import registration
 
 
+def _allow_test_admin():
+    pass
+
+
+@pytest.mark.parametrize(("method", "path", "payload"), [
+    ("PUT", "/configuration", {}),
+    ("PUT", "/configuration/capabilities", {"capabilities": {}}),
+    ("POST", "/graph-access", {}),
+])
+def test_standalone_management_defaults_to_denial(monkeypatch, method, path, payload):
+    monkeypatch.setattr(plugin_api, "load_config", lambda: pytest.fail("read before authorization"))
+    monkeypatch.setattr(plugin_api, "save_config", lambda *_: pytest.fail("write before authorization"))
+    assert plugin_api.app is not None
+    response = TestClient(plugin_api.app).request(method, path, json=payload)
+    assert response.status_code == 403
+
+
+def test_standalone_management_honors_injected_admin_policy(monkeypatch):
+    saved = []
+    monkeypatch.setattr(plugin_api, "load_config", lambda: {})
+    monkeypatch.setattr(plugin_api, "save_config", saved.append)
+
+    def authorize(request: Request):
+        # Synthetic role fixture, not a production authentication mechanism.
+        if request.headers.get("x-test-role") != "administrator":
+            raise HTTPException(status_code=403)
+
+    client = TestClient(plugin_api.create_app(authorize_management=authorize))
+    payload = {"capabilities": {"outlook": {"search": True}}}
+    assert client.put("/configuration/capabilities", json=payload, headers={"x-test-role": "viewer"}).status_code == 403
+    assert not saved
+    assert client.put("/configuration/capabilities", json=payload, headers={"x-test-role": "administrator"}).status_code == 200
+    assert len(saved) == 1
+
+
 @pytest.fixture
 def client(monkeypatch):
     monkeypatch.setattr(plugin_api, "load_config", lambda: {})
     monkeypatch.setattr(plugin_api, "save_config", lambda config, **kwargs: None)
-    return TestClient(plugin_api.create_app())
+    return TestClient(plugin_api.create_app(authorize_management=_allow_test_admin))
 
 
 @pytest.mark.parametrize("key", ["sharepoint.list_sites", "outlook.send"])
@@ -73,7 +109,7 @@ def test_configuration_put_persists_only_plugin_settings(monkeypatch):
     saved = []
     monkeypatch.setattr(plugin_api, "load_config", lambda: {"other": {"keep": True}})
     monkeypatch.setattr(plugin_api, "save_config", lambda config, **kwargs: saved.append(config))
-    client = TestClient(plugin_api.create_app())
+    client = TestClient(plugin_api.create_app(authorize_management=_allow_test_admin))
     payload = {"tenant_id": "tenant-sentinel", "client_id": "client-sentinel", "user_id": "user-sentinel",
                "authentication_mode": "application", "capabilities": {"outlook": {"search": True}}}
     response = client.put("/configuration", json=payload)
@@ -93,7 +129,7 @@ def test_capabilities_put_updates_only_operation_flags(monkeypatch):
     }
     monkeypatch.setattr(plugin_api, "load_config", lambda: original)
     monkeypatch.setattr(plugin_api, "save_config", lambda config, **kwargs: saved.append(config))
-    client = TestClient(plugin_api.create_app())
+    client = TestClient(plugin_api.create_app(authorize_management=_allow_test_admin))
     capabilities = {"sharepoint": {"list_sites": True, "create_list": False}}
 
     response = client.put("/configuration/capabilities", json={"capabilities": capabilities})
@@ -122,7 +158,7 @@ def test_capabilities_put_rejects_unknown_or_non_boolean_flags(monkeypatch, capa
     monkeypatch.setattr(plugin_api, "load_config", lambda: {})
     monkeypatch.setattr(plugin_api, "save_config", lambda config, **kwargs: saved.append(config))
 
-    response = TestClient(plugin_api.create_app()).put(
+    response = TestClient(plugin_api.create_app(authorize_management=_allow_test_admin)).put(
         "/configuration/capabilities", json={"capabilities": capabilities}
     )
 
@@ -164,7 +200,7 @@ def test_preflight_is_local_and_sanitized(monkeypatch):
     }}}}})
     called = []
     monkeypatch.setattr(plugin_api, "build_preflight", lambda settings, **kwargs: called.append(settings) or {"locally_ready": False, "remote_verification": "not_tested"})
-    response = TestClient(plugin_api.create_app()).get("/preflight")
+    response = TestClient(plugin_api.create_app(authorize_management=_allow_test_admin)).get("/preflight")
     assert response.status_code == 200
     assert response.json()["remote_verification"] == "not_tested"
     assert sentinel not in response.text

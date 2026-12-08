@@ -51,11 +51,14 @@ function isPreflightResponse(value) {
     && (!Array.isArray(value.missing) || value.missing.every((item) => typeof item === "string"));
 }
 
-function useDashboardQuery(ctx, path, guard) {
+function useDashboardQuery(ctx, path, guard, scope = identityScope()) {
   return useQuery({
-    queryKey: ["microsoft365", path],
+    queryKey: ["microsoft365", scope, path],
     queryFn: async () => {
-      const payload = await ctx.rest(path, { method: "GET" });
+      if (identityScope() !== scope) throw new Error("Dashboard scope changed.");
+      const profile = JSON.parse(scope)[1];
+      const payload = await ctx.rest(path, { method: "GET", ...(profile ? { profile } : {}) });
+      if (identityScope() !== scope) throw new Error("Dashboard scope changed.");
       if (!guard(payload)) throw new Error("Invalid dashboard response.");
       return payload;
     },
@@ -91,11 +94,8 @@ function blockedStepMessage(step, { capabilities, configuration, preflight }) {
   return null;
 }
 
-function storageName() {
-  const profile = host && host.state && host.state.profile;
-  const value = profile && typeof profile.get === "function" ? profile.get() : "default";
-  const safe = String(value || "default").replace(/[^a-zA-Z0-9._-]/g, "_");
-  return `${STORAGE_KEY}.${safe}`;
+function storageName(scope) {
+  return `${STORAGE_KEY}.${encodeURIComponent(scope)}`;
 }
 
 function textStyle(size, color) {
@@ -279,37 +279,37 @@ function CapabilitySelection({ item, mode, selected, onToggle }) {
 
 const GRAPH_CHECK_STATUS = { granted: "Granted", not_granted: "Not granted", unknown: "Unknown" };
 
-function LocalGraphChecks({ ctx }) {
+function LocalGraphChecks({ ctx, scope = identityScope() }) {
   const [results, setResults] = useState(null);
   const [message, setMessage] = useState("");
   const [running, setRunning] = useState(false);
   const inFlight = useRef(false);
 
   const test = async () => {
-    if (inFlight.current) return;
+    if (inFlight.current || identityScope() !== scope) return;
     inFlight.current = true;
     setRunning(true);
     setResults(null);
     setMessage("");
-    const profile = host.state?.profile?.get?.();
     try {
-      const result = await ctx.rest("/graph-access", { method: "POST", body: {}, timeoutMs: 60000 });
-      if (host.state?.profile?.get?.() !== profile) return;
+      const profile = JSON.parse(scope)[1];
+      const result = await ctx.rest("/graph-access", { method: "POST", body: {}, timeoutMs: 60000, ...(profile ? { profile } : {}) });
+      if (identityScope() !== scope) return;
       if (!Array.isArray(result?.permissions) || !result.permissions.every((row) =>
         typeof row?.permission === "string" && Object.hasOwn(GRAPH_CHECK_STATUS, row.status)
         && Array.isArray(row.operations) && row.operations.every((key) => typeof key === "string"))) {
         throw new Error("Invalid Graph access check response.");
       }
-      setResults({ profile, rows: result.permissions });
+      setResults(result.permissions);
     } catch {
-      if (host.state?.profile?.get?.() === profile) setMessage("Could not check Graph permissions. No grants were verified.");
+      if (identityScope() === scope) setMessage("Could not check Graph permissions. No grants were verified.");
     } finally {
       inFlight.current = false;
       setRunning(false);
     }
   };
 
-  const rows = results && results.profile === host.state?.profile?.get?.() ? results.rows : null;
+  const rows = identityScope() === scope ? results : null;
   const cell = { padding: "8px", textAlign: "left", borderBottom: "1px solid var(--ui-stroke-secondary)" };
   return jsx("div", { children: [
     jsx(Button, { onClick: test, disabled: running, children: running ? "Checking…" : "Test Microsoft Graph access" }),
@@ -340,12 +340,24 @@ function identityScope() {
   return JSON.stringify([host.state?.connectionId?.get?.(), host.state?.profile?.get?.()]);
 }
 
-function IdentityForm({ configuration, refreshPreflight }) {
+function ScopedDashboard({ page, ctx }) {
+  const [scope, setScope] = useState(identityScope());
+  useEffect(() => {
+    const refresh = () => setScope(identityScope());
+    const stopConnection = host.state?.connectionId?.listen?.(refresh);
+    const stopProfile = host.state?.profile?.listen?.(refresh);
+    refresh();
+    return () => { stopConnection?.(); stopProfile?.(); };
+  }, []);
+  return jsx(page, { ctx, scope }, scope);
+}
+
+function IdentityForm({ configuration, refreshPreflight, scope: pageScope = identityScope() }) {
   const [values, setValues] = useState({});
   const [message, setMessage] = useState("");
   const [saving, setSaving] = useState(false);
   const inFlight = useRef(false);
-  const { current: scope } = useRef(identityScope());
+  const { current: scope } = useRef(pageScope);
   const profileLabel = JSON.parse(scope)[1] || "default";
   const submit = async (event) => {
     event.preventDefault();
@@ -355,7 +367,7 @@ function IdentityForm({ configuration, refreshPreflight }) {
       return value ? [[key, value]] : [];
     }));
     if (!Object.keys(updates).length) return;
-    const profile = host.state?.profile?.get?.();
+    const profile = JSON.parse(scope)[1];
     inFlight.current = true;
     setSaving(true);
     setMessage("");
@@ -394,12 +406,12 @@ function IdentityForm({ configuration, refreshPreflight }) {
   ] });
 }
 
-function IdentitySettingsPage({ ctx }) {
-  const configuration = useDashboardQuery(ctx, "/configuration", isConfigurationResponse);
-  return jsx(Section, { title: "Microsoft 365 identity", children: jsx(IdentityForm, { configuration }, identityScope()) });
+function IdentitySettingsPage({ ctx, scope = identityScope() }) {
+  const configuration = useDashboardQuery(ctx, "/configuration", isConfigurationResponse, scope);
+  return jsx(Section, { title: "Microsoft 365 identity", children: jsx(IdentityForm, { configuration, scope }, scope) });
 }
 
-function Microsoft365Page({ ctx }) {
+function Microsoft365Page({ ctx, scope = identityScope() }) {
   const [draft, setDraft] = useState(INITIAL_DRAFT);
   const [loaded, setLoaded] = useState(false);
   const [configurationHydrated, setConfigurationHydrated] = useState(false);
@@ -409,10 +421,17 @@ function Microsoft365Page({ ctx }) {
   const [reviewComplete, setReviewComplete] = useState(false);
   const currentStepButton = useRef(null);
   const lastStep = useRef(draft.step);
-  const key = storageName();
-  const configuration = useDashboardQuery(ctx, "/configuration", isConfigurationResponse);
-  const capabilities = useDashboardQuery(ctx, "/capabilities", isCapabilitiesResponse);
-  const preflight = useDashboardQuery(ctx, "/preflight", isPreflightResponse);
+  const active = useRef(true);
+  const saveInFlight = useRef(false);
+  const key = storageName(scope);
+  const configuration = useDashboardQuery(ctx, "/configuration", isConfigurationResponse, scope);
+  const capabilities = useDashboardQuery(ctx, "/capabilities", isCapabilitiesResponse, scope);
+  const preflight = useDashboardQuery(ctx, "/preflight", isPreflightResponse, scope);
+
+  useEffect(() => {
+    active.current = true;
+    return () => { active.current = false; };
+  }, []);
 
   useEffect(() => {
     let active = true;
@@ -430,7 +449,8 @@ function Microsoft365Page({ ctx }) {
   }, [ctx, draft.step, key, loaded]);
 
   useEffect(() => {
-    if (!loaded || configurationHydrated || !configuration.data || !capabilities.data) return;
+    if (!loaded || configurationHydrated || !configuration.data || !capabilities.data
+      || configuration.data.authentication_mode !== capabilities.data.authentication_mode) return;
     setDraft((current) => ({
       ...current,
 
@@ -462,6 +482,8 @@ function Microsoft365Page({ ctx }) {
     boundedSelected(draft.selected).includes(stableOperationId(item.service, item.operation))).length;
   const configuredMode = configuration.data && configuration.data.authentication_mode;
   const capabilityMode = capabilities.data && capabilities.data.authentication_mode;
+  const canSaveCapabilities = configurationHydrated && Boolean(configuration.data && capabilities.data)
+    && !configuration.isError && !capabilities.isError && configuredMode === capabilityMode;
   const preflightData = preflight.data;
   const progressionState = { capabilities, configuration, preflight };
   const canAdvance = canAdvanceFromStep(draft.step, progressionState);
@@ -476,17 +498,23 @@ function Microsoft365Page({ ctx }) {
   };
 
   const saveCapabilities = async () => {
-    if (!capabilities.data || !configurationHydrated) {
+    const currentScope = () => active.current && identityScope() === scope;
+    if (saveInFlight.current || !currentScope()) return;
+    if (!canSaveCapabilities) {
       setCapabilitiesMessage("Wait for the current configuration and capability list to load before saving.");
       return;
     }
+    saveInFlight.current = true;
     setSavingCapabilities(true);
     setCapabilitiesMessage("");
     try {
+      const profile = JSON.parse(scope)[1];
       const saved = await ctx.rest("/configuration/capabilities", {
         method: "PUT",
+        ...(profile ? { profile } : {}),
         body: { capabilities: capabilitiesFromSelection(capabilityRows, draft.selected) },
       });
+      if (!currentScope()) return;
       if (!isCapabilitiesSaveResponse(saved)) throw new Error("Invalid capability save response.");
       setDraft((current) => ({
         ...current,
@@ -496,9 +524,10 @@ function Microsoft365Page({ ctx }) {
       setCapabilitiesMessage("Capabilities saved to the Microsoft 365 plugin settings.");
       await Promise.all([configuration.refetch(), preflight.refetch()]);
     } catch {
-      setCapabilitiesMessage("Could not save capabilities. Check the selection and try again.");
+      if (currentScope()) setCapabilitiesMessage("Could not save capabilities. Check the selection and try again.");
     } finally {
-      setSavingCapabilities(false);
+      saveInFlight.current = false;
+      if (currentScope()) setSavingCapabilities(false);
     }
   };
 
@@ -530,7 +559,7 @@ function Microsoft365Page({ ctx }) {
         jsx("li", { children: "Enter the app details in Identity, then verify the grants in Authorisation Check." }),
       ] }),
     ] }) : null,
-    draft.step === 2 ? jsx(Section, { title: "Identity", children: jsx(IdentityForm, { configuration, refreshPreflight: preflight.refetch }, identityScope()) }) : null,
+    draft.step === 2 ? jsx(Section, { title: "Identity", children: jsx(IdentityForm, { configuration, refreshPreflight: preflight.refetch, scope }, scope) }) : null,
     draft.step === 0 ? jsx(Section, { title: "Available capabilities", children: [
       jsx(QueryMessage, { query: capabilities, loading: "Loading capabilities…", error: "Could not load capabilities.", empty: "No capabilities were published by the dashboard." }),
       capabilityRows.length ? jsx("p", { role: "status", "aria-live": "polite", style: textStyle("13px", "var(--ui-text-secondary)"), children: `${selectedCount} operation(s) selected out of ${capabilityRows.length}. Operations unavailable in this authentication mode are visible but disabled. Selected writes still require host approval.` }) : null,
@@ -543,12 +572,12 @@ function Microsoft365Page({ ctx }) {
         ] })) }),
       ] })) }) : null,
       jsx("div", { style: { marginTop: "16px" }, children: [
-        jsx(Button, { onClick: saveCapabilities, disabled: savingCapabilities || !configurationHydrated || !capabilities.data, children: savingCapabilities ? "Saving…" : "Save capabilities" }),
+        jsx(Button, { onClick: saveCapabilities, disabled: savingCapabilities || !canSaveCapabilities, children: savingCapabilities ? "Saving…" : "Save capabilities" }),
         draftDirty ? jsx("p", { style: textStyle("12px", "var(--ui-text-secondary)"), children: "Unsaved capability changes" }) : null,
         capabilitiesMessage ? jsx("p", { role: "status", "aria-live": "polite", style: textStyle("13px", "var(--ui-text-secondary)"), children: capabilitiesMessage }) : null,
       ] }),
     ] }) : null,
-    onAuthorisation ? jsx(Section, { title: "Authorisation Check", children: jsx(LocalGraphChecks, { ctx }) }) : null,
+    onAuthorisation ? jsx(Section, { title: "Authorisation Check", children: jsx(LocalGraphChecks, { ctx, scope }) }) : null,
     onReview ? jsx(Section, { title: "Review", children: [
       jsx("p", { children: "This review checks saved local settings only. It does not contact Microsoft or verify tenant access." }),
       jsx(QueryMessage, { query: preflight, loading: "Running preflight…", error: "Could not run preflight." }),
@@ -569,8 +598,8 @@ export default {
   name: "Microsoft 365",
   defaultEnabled: false,
   register(ctx) {
-    ctx.registerSettingsPage?.({ id: "identity", title: "Microsoft 365", icon: "cloud", render: () => jsx(IdentitySettingsPage, { ctx }) });
-    ctx.register({ id: "microsoft365-route", area: ROUTES_AREA, data: { path: "/microsoft365" }, render: () => jsx(Microsoft365Page, { ctx }) });
+    ctx.registerSettingsPage?.({ id: "identity", title: "Microsoft 365", icon: "cloud", render: () => jsx(ScopedDashboard, { page: IdentitySettingsPage, ctx }) });
+    ctx.register({ id: "microsoft365-route", area: ROUTES_AREA, data: { path: "/microsoft365" }, render: () => jsx(ScopedDashboard, { page: Microsoft365Page, ctx }) });
     ctx.register({ id: "microsoft365-sidebar", area: SIDEBAR_NAV_AREA, data: { path: "/microsoft365", label: "Microsoft 365", codicon: "cloud" } });
     ctx.register({ id: "microsoft365-command", area: PALETTE_AREA, data: { label: "Configure Microsoft 365", keywords: ["Microsoft", "365", "configuration"] }, run: () => host.navigate("/microsoft365") });
   },

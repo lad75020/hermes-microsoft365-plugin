@@ -28,6 +28,23 @@ SESSION_URL = "https://tenant.sharepoint.com/session"
 SESSION_URL_SENTINEL = f"{SESSION_URL}?tempauth={SENTINEL}"  # pragma: allowlist secret
 
 
+def test_inline_size_budget_checked_before_decode_and_session_creation(monkeypatch):
+    from microsoft365 import files
+
+    # 2 and 3 decoded bytes occupy the same number of encoded characters.
+    assert files.decode_bounded_base64("YWI=", limit_bytes=2) == b"ab"
+    monkeypatch.setattr(upload_session, "INLINE_UPLOAD_LIMIT_BYTES", 2)
+    monkeypatch.setattr(base64, "b64decode", lambda *a, **k: pytest.fail("decoded above budget"))
+    with pytest.raises(files.TransferError) as refusal:
+        upload_session.upload_file_session(
+            object(), drive_id=DRIVE, path="fixture.txt", content_base64="YWJj",
+            content_type="text/plain", execute=lambda *a, **k: pytest.fail("created a session"),
+            put=lambda *a, **k: pytest.fail("sent a fragment"), sleep=lambda _: None,
+        )
+    assert refusal.value.size_bytes == 3
+    assert refusal.value.limit_bytes == 2
+
+
 class ChunkRecorder:
     """A recording fragment seam: no HTTP, deterministic outcomes.
 

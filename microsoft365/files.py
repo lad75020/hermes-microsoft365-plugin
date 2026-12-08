@@ -150,10 +150,10 @@ def preauthenticated_response(
 #: *lower* it; asking for more fails closed instead of silently widening the contract.
 SIMPLE_TRANSFER_LIMIT_BYTES = 10 * 1024 * 1024
 
-#: The ceiling of a resumable upload session, straight from Graph's own limit. It lives here
-#: because the bound-checked decoder is shared: a session must never widen the simple-transfer
-#: contract, it decodes against its own bound.
+#: Graph's service-side ceiling, not a local memory budget.
 SESSION_TRANSFER_LIMIT_BYTES = 250 * 1024 * 1024 * 1024
+#: Local ceiling for inline Base64, including uploads sent in resumable fragments.
+INLINE_UPLOAD_LIMIT_BYTES = 32 * 1024 * 1024
 
 #: Default identifier of a path-addressed drive item (``root`` = the drive's root).
 DEFAULT_PATH_IDENTIFIER = "root"
@@ -382,43 +382,6 @@ def validate_content_type(content_type: Any) -> str:
     return text
 
 
-def _decode_base64_text(encoded: Any, *, limit_bytes: int) -> bytes:
-    """Decode base64 under the encoded-length gate, then under the decoded-size gate.
-
-    The order is the contract: an oversized payload is refused *before* decoding (and before
-    the payload is even validated as base64), so nothing above the bound is ever decoded or
-    allocated, and the failure says the simple transfer is not implemented rather than
-    blaming the caller's encoding.
-
-    ``validate=True`` is what makes the payload *base64* rather than something that merely
-    needs base64's permissive alphabet filtering: without it ``"YWJj$"`` silently decodes to
-    ``b"abc"`` and ``"  "`` to an empty file, so an upload could carry bytes no caller ever
-    encoded.
-    """
-    try:
-        limit = _validated_limit(limit_bytes)
-    except TransferError as exc:
-        # A caller asking for more than the simple-transfer contract is asking for a session
-        # transfer, which decodes against its own (much larger) bound instead.
-        if exc.status != INVALID_TRANSFER_LIMIT:
-            raise
-        limit = _validated_session_limit(limit_bytes)
-    return decode_bounded_base64(encoded, limit_bytes=limit)
-
-
-def _validated_session_limit(limit_bytes: Any) -> int:
-    """The ceiling an upload *session* accepts, checked without the simple-transfer bound."""
-    if isinstance(limit_bytes, bool) or not isinstance(limit_bytes, int):
-        raise TransferError("configuration_error", status=INVALID_TRANSFER_LIMIT)
-    if not 1 <= limit_bytes <= SESSION_TRANSFER_LIMIT_BYTES:
-        raise TransferError(
-            "configuration_error",
-            status=INVALID_TRANSFER_LIMIT,
-            limit_bytes=SESSION_TRANSFER_LIMIT_BYTES,
-        )
-    return limit_bytes
-
-
 def decode_bounded_base64(encoded: Any, *, limit_bytes: int) -> bytes:
     """Decode base64 under an explicit bound, refusing an oversized payload before decoding.
 
@@ -434,6 +397,14 @@ def decode_bounded_base64(encoded: Any, *, limit_bytes: int) -> bytes:
             status=UPLOAD_SESSION_NOT_IMPLEMENTED,
             limit_bytes=limit_bytes,
             encoded_length=len(encoded),
+        )
+    size = decoded_base64_length(encoded)
+    if size > limit_bytes:
+        raise TransferError(
+            "operation_not_implemented",
+            status=UPLOAD_SESSION_NOT_IMPLEMENTED,
+            limit_bytes=limit_bytes,
+            size_bytes=size,
         )
     try:
         payload = base64.b64decode(encoded, validate=True)
@@ -461,9 +432,9 @@ def decoded_base64_length(encoded: Any) -> int:
     """
     if not isinstance(encoded, str) or len(encoded) % 4:
         raise TransferError("validation_error", status=INVALID_CONTENT_BASE64)
-    padding = len(encoded) - len(encoded.rstrip("="))
-    if padding > 2:
+    if encoded.endswith("==="):
         raise TransferError("validation_error", status=INVALID_CONTENT_BASE64)
+    padding = 2 if encoded.endswith("==") else int(encoded.endswith("="))
     return (len(encoded) // 4) * 3 - padding
 
 
@@ -703,7 +674,7 @@ def upload_file(
     address = drive_item_address(drive_item_id=drive_item_id, path=path, identifier=identifier)
     bound = _validated_limit(limit_bytes)
     media_type = validate_content_type(content_type)
-    payload = _decode_base64_text(content_base64, limit_bytes=bound)
+    payload = decode_bounded_base64(content_base64, limit_bytes=bound)
     adapter = _request_adapter(client)
 
     _require_content_request(

@@ -252,7 +252,8 @@ const isConfigurationResponse = () => true;
 let settingsPage;
 plugin.register({register() {}, registerSettingsPage: page => settingsPage = page});
 assert.equal(settingsPage.title, 'Microsoft 365');
-assert.equal(settingsPage.render().type, IdentitySettingsPage);
+assert.equal(settingsPage.render().type, ScopedDashboard);
+assert.equal(settingsPage.render().page, IdentitySettingsPage);
 assert.equal(IdentitySettingsPage({ctx: {}}).children.type, IdentityForm);
 const form = () => { cursor = 0; return IdentityForm({configuration}); };
 const field = name => form().children.find(node => node?.type === 'label' && node.children[0].children === name).children[1];
@@ -309,6 +310,100 @@ def test_permission_helper_preserves_honest_query_states():
     assert "Could not load capabilities." in source
     assert "No capabilities were published by the dashboard." in source
     assert "query.data.operations.length === 0" in source
+
+
+def test_capability_scope_isolates_cache_drafts_and_late_reads():
+    source = PLUGIN.read_text(encoding="utf-8")
+    script = """
+const assert = require('node:assert/strict');
+let profile = 'alpha', connection = 'one', state, refresh;
+const host = {state: {
+  profile: {get: () => profile, listen: callback => { refresh = callback; }},
+  connectionId: {get: () => connection, listen: callback => { refresh = callback; }},
+}};
+const useState = initial => [state ?? initial, value => { state = value; }];
+const useEffect = effect => effect();
+const useQuery = options => options;
+const jsx = (type, props, key) => ({type, props, key});
+const STORAGE_KEY = 'draft';
+""" + source[source.index("function useDashboardQuery"):source.index("function canAdvanceFromStep")] + source[
+        source.index("function storageName"):source.index("function textStyle")
+    ] + source[source.index("function identityScope"):source.index("function IdentityForm")] + """
+(async () => {
+  let release;
+  const calls = [];
+  const ctx = {rest: async (...args) => {
+    calls.push(args);
+    return new Promise(resolve => { release = resolve; });
+  }};
+  const first = ScopedDashboard({page: 'wizard', ctx});
+  const query = useDashboardQuery(ctx, '/configuration', Boolean, first.key);
+  const read = query.queryFn();
+  assert.equal(calls[0][1].profile, 'alpha');
+  connection = 'two'; refresh();
+  const second = ScopedDashboard({page: 'wizard', ctx});
+  assert.notEqual(first.key, second.key);
+  assert.notEqual(storageName(first.key), storageName(second.key));
+  assert.notDeepEqual(query.queryKey, useDashboardQuery(ctx, '/configuration', Boolean, second.key).queryKey);
+  release({capabilities: {}});
+  await assert.rejects(read, /scope changed/);
+  await assert.rejects(query.queryFn(), /scope changed/);
+  assert.equal(calls.length, 1);
+  profile = 'beta'; refresh();
+  assert.notEqual(second.key, ScopedDashboard({page: 'wizard', ctx}).key);
+})().catch(error => { console.error(error); process.exitCode = 1; });
+"""
+    result = subprocess.run(["node", "-"], input=script, capture_output=True, text=True, check=False)
+    assert result.returncode == 0, result.stderr
+
+
+def test_capability_save_uses_loaded_scope_and_discards_late_result():
+    source = PLUGIN.read_text(encoding="utf-8")
+    script = """
+const assert = require('node:assert/strict');
+let profile = 'alpha', connection = 'one', resolveSave;
+const host = {state: {profile: {get: () => profile}, connectionId: {get: () => connection}}};
+const scope = JSON.stringify(['one', 'alpha']);
+const active = {current: true}, saveInFlight = {current: false};
+const canSaveCapabilities = true;
+const capabilityRows = [], draft = {selected: []};
+const capabilitiesFromSelection = () => ({outlook: {search: true}});
+const isCapabilitiesSaveResponse = value => Boolean(value.capabilities);
+const setSavingCapabilities = () => {}, setCapabilitiesMessage = () => {};
+const updates = [];
+const setDraft = () => updates.push('draft');
+const setDraftDirty = () => updates.push('dirty');
+const configuration = {refetch: () => updates.push('configuration')};
+const preflight = {refetch: () => updates.push('preflight')};
+const calls = [];
+const ctx = {rest: (...args) => { calls.push(args); return new Promise(resolve => { resolveSave = resolve; }); }};
+""" + source[source.index("function identityScope"):source.index("function ScopedDashboard")] + source[
+        source.index("  const saveCapabilities ="):source.index('  return jsx("main"')
+    ] + """
+(async () => {
+  connection = 'two';
+  await saveCapabilities();
+  connection = 'one'; profile = 'beta';
+  await saveCapabilities();
+  assert.deepEqual(calls, []);
+  profile = 'alpha';
+  const pending = saveCapabilities();
+  assert.deepEqual(calls, [['/configuration/capabilities', {
+    method: 'PUT', profile: 'alpha', body: {capabilities: {outlook: {search: true}}},
+  }]]);
+  connection = 'two';
+  resolveSave({capabilities: {outlook: {search: true}}});
+  await pending;
+  assert.deepEqual(updates, []);
+  connection = 'one';
+  const sameScope = saveCapabilities();
+  resolveSave({capabilities: {outlook: {search: true}}});
+  await sameScope;
+  assert.deepEqual(updates, ['draft', 'dirty', 'configuration', 'preflight']);
+})().catch(error => { console.error(error); process.exitCode = 1; });
+"""
+    result = subprocess.run(["node", "-"], input=script, capture_output=True, text=True, check=False)
+    assert result.returncode == 0, result.stderr
 
 
 def test_preflight_renders_bounded_local_diagnostic_details_and_ready_state():

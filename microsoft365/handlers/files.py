@@ -23,10 +23,9 @@ Action-specific rules this module owns (what the shared argument contract cannot
   bounded-streaming transport (preauthenticated URL, separate unauthenticated client, strict
   byte budget enforced during the read, pre/post metadata pinned by id+eTag); anything larger
   still fails closed (``download_range_not_implemented``) until a bounded host artifact sink
-  exists to carry a larger file without fully buffering it. Uploads enforce the 10 MiB
-  simple-transfer bound before allocation, with the content type of a download read from
-  authenticated metadata only, and an upload whose size exceeds the simple-transfer bound is
-  *not* refused -- it is routed through the resumable upload session in
+  exists to carry a larger file without fully buffering it. Download content type comes from
+  authenticated metadata only. Inline uploads are capped at 32 MiB decoded before allocation;
+  uploads above the 10 MiB simple-transfer threshold use the resumable session in
   ``microsoft365/upload_session.py``, which is also what carries the explicit
   ``conflict_behavior`` (``replace``/``rename``/``fail``) a simple ``PUT /content`` cannot honor.
 

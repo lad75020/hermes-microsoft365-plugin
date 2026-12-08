@@ -12,7 +12,7 @@ from .contract import (
     ConfigurationError,
     Settings,
     WRITE_OPERATIONS,
-    operation_status,
+    selected_and_executable,
 )
 from .execution import ExecutionError, run_async
 from .errors import GraphError
@@ -195,8 +195,7 @@ def active_actions(settings: Settings, service: str) -> tuple[str, ...]:
     return tuple(
         operation
         for operation in OPERATIONS[service]
-        if operation in settings.selected(service)
-        and operation_status(settings.authentication_mode, service, operation).executable
+        if selected_and_executable(settings, settings.authentication_mode, service, operation)
     )
 
 

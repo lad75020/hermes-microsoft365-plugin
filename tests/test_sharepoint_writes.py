@@ -452,3 +452,15 @@ def test_preflight_reports_only_the_selected_writes_and_documented_permissions()
         assert row["write"] and row["executable"]
         assert row["permissions"] == [permission]
         assert row["remote_verification"] == "not_tested"
+
+
+def test_delegated_scopes_ignore_unavailable_teams_operations():
+    from microsoft365.contract import Settings, delegated_scopes
+    from microsoft365.registration import active_actions
+
+    settings = Settings.from_mapping({
+        "authentication_mode": "delegated", "capabilities": {"teams": True},
+    })
+    assert "search_messages" not in active_actions(settings, "teams")
+    assert "ChannelMessage.Read.All" not in delegated_scopes(settings)
+    assert {"Chat.Read", "Channel.ReadBasic.All"} <= set(delegated_scopes(settings))

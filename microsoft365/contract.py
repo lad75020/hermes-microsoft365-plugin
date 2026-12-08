@@ -1324,12 +1324,12 @@ _DELEGATED_SCOPES: dict[str, tuple[str, ...]] = {
 
 
 def delegated_scopes(settings: "Settings") -> tuple[str, ...]:
-    """Return the least-privileged delegated scopes for enabled operations."""
+    """Return delegated scopes for selected operations that can execute in delegated mode."""
     selected = (
         f"{service}.{operation}"
         for service, operations in settings.capabilities.items()
-        for operation, enabled in operations.items()
-        if enabled
+        for operation in operations
+        if selected_and_executable(settings, "delegated", service, operation)
     )
     return tuple(dict.fromkeys(scope for key in selected for scope in _DELEGATED_SCOPES[key]))
 
@@ -1724,6 +1724,14 @@ def operation_status(auth_mode: str, service: str, operation: str) -> OperationS
         definition.implementation_status,
         definition.executable,
         support.reason,
+    )
+
+
+def selected_and_executable(settings: "Settings", mode: str, service: str, operation: str) -> bool:
+    """Apply the same selection and mode gate to dispatch and permission requests."""
+    return (
+        settings.capabilities.get(service, {}).get(operation) is True
+        and operation_status(mode, service, operation).executable
     )
 
 

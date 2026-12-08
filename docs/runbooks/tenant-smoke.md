@@ -137,6 +137,7 @@ Esta etapa é a que mais vale exercitar, porque é onde um `2xx` pode não signi
 | `status` | Significado |
 | --- | --- |
 | `upload_session_incomplete` | a sessão parou sem completar; nada foi dado como sucesso |
+| `inline_upload_too_large` | o upload inline ultrapassa o limite local de 32 MiB decodificados |
 | `download_size_mismatch` | o total montado difere do tamanho declarado nos metadados |
 | `range_window_mismatch` | o servidor devolveu uma janela diferente da pedida — transferência recusada |
 | `range_not_content_partial` | o servidor ignorou o `Range`; recusado em vez de aceito como arquivo inteiro |
@@ -243,8 +244,8 @@ Diga isto junto com o resultado, para que ninguém leia mais do que a evidência
 
 - **Não prova durabilidade.** O estado de correlação e de rota do Teams é local ao processo;
   reinício perde vinculações e múltiplas réplicas precisariam de store compartilhado.
-- **Não prova escala.** As transferências são bufferizadas em memória; o teto de 250 GiB é do
-  Graph, não do que uma chamada de tool consegue carregar.
+- **Não prova escala.** Uploads Base64 inline aceitam até 32 MiB decodificados, inclusive em
+  sessões retomáveis. O teto de 250 GiB do Graph não é o limite de memória do plugin.
 - **Não prova idempotência sob concorrência.** Não há verificação de ETag em leitura pós-escrita
   para todas as operações, nem coordenação entre instâncias.
 - **Não cobre as escritas delegadas num tenant de aplicação.** `teams.send_messages`,

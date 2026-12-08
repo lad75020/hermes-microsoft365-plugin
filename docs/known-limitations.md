@@ -108,7 +108,7 @@ What remains with the host: a mutation that rewrites a fully valid payload of on
 
 ## Delivery
 
-- **The dashboard API relies on the host's access controls.** `microsoft365/dashboard/plugin_api.py` supplies no authentication of its own; its `PUT /configuration` route changes plugin settings. Mount it only inside the trusted local Hermes dashboard, with the host's authentication, authorization and browser-request protections. Do not expose `create_app()` directly on a public interface. Any remote deployment must enforce those controls before requests reach this router; excluding secrets from responses does not authorize configuration writes.
+- **The dashboard API relies on the host's access controls.** The standalone `create_app()` denies management requests by default, including settings writes and live Graph diagnostics. To enable them, supply an `authorize_management` dependency that verifies administrator access and raises on denial. Hermes mounts the exported router separately; that mount still requires host authentication, authorization, and browser-request protections.
 - The repository has a SHA-pinned catalog proposal in upstream PR #114530, but it is not official until that PR is merged.
 - Plugin validation/doctor are CI gates only where the pinned Hermes release exposes the commands compatibly.
 - No production support or remote tenant behavior is claimed; the current release remains pre-release.
@@ -122,7 +122,8 @@ What remains with the host: a mutation that rewrites a fully valid payload of on
   every failure is a sanitized taxonomy error with an explicit `status`.
 - No tenant credential is attached to fragment PUTs: the URL is already authorized, and widening
   the blast radius to a second origin is not done.
-- A stuck session cannot spin forever: replays are bounded across the whole transfer and the fragment budget scales with the payload (`ceil(total / chunk_size)` plus a small slack), so it can never prevent a legitimate 250 GiB session from finishing. Fragments are strictly smaller than 60 MiB, as Graph requires.
+- Inline Base64 uploads accept at most 32 MiB decoded, including resumable uploads. The Graph service limit is not a local memory budget. Simple uploads still use a 10 MiB threshold.
+- A stuck session cannot spin forever: replays are bounded across the whole transfer and the fragment budget scales with the payload (`ceil(total / chunk_size)` plus a small slack). Fragments are strictly smaller than 60 MiB, as Graph requires.
 - `nextExpectedRanges` is parsed strictly (ASCII `start-end` / `start-` intervals, ordered, in bounds); the upload resumes at the earliest gap and never sends past that gap's end.
 - After an ambiguous fragment failure (transport error, lost response, `416` or a retryable `5xx`) the session status is read from the upload URL with the same unauthenticated client and the transfer resumes from the ranges Graph reports, under a bounded budget. A possibly committed final fragment that cannot be resolved returns `upload_commit_uncertain` without replaying or cancelling.
 - Fragment responses are streamed: the status is checked first and only small identity-encoded JSON bodies (64 KiB cap) are read.

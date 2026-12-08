@@ -92,7 +92,7 @@ def test_batch_does_not_authenticate_for_empty_or_delegated_selection(monkeypatc
     monkeypatch.setattr(dg, 'create_graph_client', lambda settings: pytest.fail('must not authenticate'))
     assert dg.check_configured_grants(Settings()) == []
     assert dg.check_configured_grants(Settings(authentication_mode='delegated', capabilities={
-        'teams': {'list_teams': True},
+        'teams': {'list_teams': True, 'search_messages': True},
     })) == [{'permission': 'Team.ReadBasic.All', 'status': 'unknown', 'operations': ['teams.list_teams']}]
 
 

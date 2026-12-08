@@ -65,7 +65,7 @@ from .contract import (
     operation_status,
 )
 from .errors import CATEGORIES, GraphError
-from .files import SESSION_TRANSFER_LIMIT_BYTES
+from .files import INLINE_UPLOAD_LIMIT_BYTES, decoded_base64_length
 from .upload_session import CHUNK_SIZE_MULTIPLE, CONFLICT_BEHAVIORS, MAX_CHUNK_SIZE
 
 #: Ceiling for an opaque Graph identifier (``user_id``, ``message_id``, ``drive_id`` ...).
@@ -86,10 +86,9 @@ MAX_TIME_ZONE_LENGTH = 64
 MAX_ETAG_LENGTH = 200
 #: Ceiling for a media type.
 MAX_MEDIA_TYPE_LENGTH = 128
-#: Ceiling for the decoded size of an encoded upload payload. The simple ``PUT /content``
-#: contract tops out at 10 MiB; anything larger is carried by a resumable upload session, so
-#: the validator must accept a payload the simple transfer alone could never hold.
-MAX_UPLOAD_DECODED_BYTES = SESSION_TRANSFER_LIMIT_BYTES
+#: Local decoded-size ceiling for inline uploads, including resumable transfers above the
+#: 10 MiB simple-transfer threshold.
+MAX_UPLOAD_DECODED_BYTES = INLINE_UPLOAD_LIMIT_BYTES
 #: Ceiling for the *encoded* representation, computed from the decoded ceiling so the encoded
 #: gate is the exact size of a maximum payload (a test pins the arithmetic).
 MAX_UPLOAD_ENCODED_CHARS = 4 * ((MAX_UPLOAD_DECODED_BYTES + 2) // 3)
@@ -930,10 +929,9 @@ def _validate_base64(context: _Context, name: str, value: Any, spec: ArgumentSpe
         _reject(
             f"{name} is larger than the {spec.max_length} encoded characters this call accepts"
         )
-    if len(value) % 4 or not _BASE64_PATTERN.match(value):
+    if len(value) % 4 or not _BASE64_PATTERN.fullmatch(value):
         _reject(f"{name} must be padded base64 with the standard alphabet")
-    padding = len(value) - len(value.rstrip("="))
-    decoded_size = (len(value) // 4) * 3 - padding
+    decoded_size = decoded_base64_length(value)
     if decoded_size > MAX_UPLOAD_DECODED_BYTES:
         _reject(
             f"{name} decodes to more than the {MAX_UPLOAD_DECODED_BYTES} bytes this call "

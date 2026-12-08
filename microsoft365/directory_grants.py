@@ -9,7 +9,7 @@ from msgraph.generated.service_principals.service_principals_request_builder imp
 from msgraph.generated.service_principals.item.app_role_assignments.app_role_assignments_request_builder import AppRoleAssignmentsRequestBuilder
 
 from .client import create_graph_client
-from .contract import OPERATION_REGISTRY, operation_status
+from .contract import OPERATION_REGISTRY, operation_status, selected_and_executable
 from .execution import execute_request, request_information_sender
 from .paging import validate_next_link
 
@@ -97,12 +97,12 @@ def check_grants(settings, key: str) -> str:
 
 
 def check_configured_grants(settings) -> list[dict]:
-    """Check each distinct permission required by the persisted operation selection."""
+    """Check each distinct permission required by selected executable operations."""
     if settings is None:
         return []
     required_by = {}
     for key, definition in OPERATION_REGISTRY.items():
-        if definition.operation not in settings.selected(definition.service):
+        if not selected_and_executable(settings, settings.authentication_mode, definition.service, definition.operation):
             continue
         support = definition.support_for(settings.authentication_mode)
         for permission in support.permissions if support is not None else ():

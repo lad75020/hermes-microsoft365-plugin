@@ -61,6 +61,7 @@ from . import execution
 from .errors import MESSAGES, GraphError
 from .files import (
     DEFAULT_PATH_IDENTIFIER,
+    INLINE_UPLOAD_LIMIT_BYTES,
     SIMPLE_TRANSFER_LIMIT_BYTES,
     SESSION_TRANSFER_LIMIT_BYTES,
     TransferError,
@@ -91,7 +92,7 @@ CONFLICT_BEHAVIORS = ("replace", "rename", "fail")
 #: Bound on replayed attempts for one chunk before the transfer is reported as failed.
 MAX_CHUNK_ATTEMPTS = 5
 
-#: Graph's own upper bound for a single upload session (250 GiB), shared with the decoder.
+#: Graph's upper bound for a single upload session, independent of inline allocation.
 MAX_SESSION_BYTES = SESSION_TRANSFER_LIMIT_BYTES
 
 #: How many fragments beyond the ones the payload actually needs a transfer may send before it
@@ -123,6 +124,7 @@ _RECONCILE_STATUSES = frozenset({408, 416, 429, 500, 502, 503, 504})
 _MAX_STATUS_PROBES = 3
 _MAX_REPLY_BYTES = 64 * 1024
 UPLOAD_SESSION_TOO_LARGE = "upload_session_too_large"
+INLINE_UPLOAD_TOO_LARGE = "inline_upload_too_large"
 UPLOAD_SESSION_NO_NAME = "upload_session_no_name"
 
 _ACTIONS = {
@@ -614,7 +616,7 @@ def upload_file_session(
     An unresolved potential commit is not cancelled or replayed; the caller must check the
     destination before starting a new upload.
     """
-    from .files import decode_bounded_base64
+    from .files import UPLOAD_SESSION_NOT_IMPLEMENTED, decode_bounded_base64
 
     cancel = cancel_upload_session if cancel is None else cancel
     drive = validate_drive_id(drive_id)
@@ -622,7 +624,17 @@ def upload_file_session(
     behavior = validate_conflict_behavior(conflict_behavior)
     size = validate_chunk_size(chunk_size)
     media_type = validate_content_type(content_type)
-    payload = decode_bounded_base64(content_base64, limit_bytes=MAX_SESSION_BYTES)
+    try:
+        payload = decode_bounded_base64(content_base64, limit_bytes=INLINE_UPLOAD_LIMIT_BYTES)
+    except TransferError as exc:
+        if exc.status != UPLOAD_SESSION_NOT_IMPLEMENTED:
+            raise
+        raise TransferError(
+            "validation_error", status=INLINE_UPLOAD_TOO_LARGE,
+            action="use an inline upload within the decoded size limit",
+            limit_bytes=exc.limit_bytes, size_bytes=exc.size_bytes,
+            encoded_length=exc.encoded_length,
+        ) from None
     validate_session_size(len(payload))
 
     upload_url, ranges = create_upload_session(
@@ -776,8 +788,8 @@ def upload_file_auto(
 
     * ``replace`` within :data:`microsoft365.files.SIMPLE_TRANSFER_LIMIT_BYTES` -> one simple
       ``PUT /content``. One request, no session, no pre-authenticated URL.
-    * anything else -- a larger file, or ``fail``/``rename``, which a simple PUT cannot express
-      -- goes through the resumable session.
+    * Larger inline files and ``fail``/``rename`` go through the resumable session.
+      The local inline size limit applies regardless of strategy.
 
     Both paths return the same shape so the caller reconciles one result contract.
 

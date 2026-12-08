@@ -15,7 +15,7 @@ import sys
 from typing import Any
 
 try:
-    from fastapi import APIRouter, FastAPI, Request
+    from fastapi import APIRouter, Depends, FastAPI, HTTPException, Request
     from fastapi.responses import JSONResponse
     from starlette.concurrency import run_in_threadpool
 except ImportError:  # pragma: no cover - the host supplies FastAPI
@@ -261,11 +261,23 @@ if router is not None:
         return {"operation": key, "status": await run_in_threadpool(_check_graph_access, settings, key)}
 
 
-def create_app() -> Any:
+async def _deny_standalone_management(request: Request) -> None:
+    # The standalone app has no Hermes principal or profile authorization.
+    if request.method not in {"GET", "HEAD", "OPTIONS"}:
+        raise HTTPException(status_code=403, detail="Management requires dashboard authorization")
+
+
+def create_app(*, authorize_management=None) -> Any:
+    """Mount a standalone dashboard with optional host-supplied authorization.
+
+    The dependency must raise on denial; a return value is not a verdict.
+    The exported router is mounted separately by Hermes under its own policy.
+    """
     if FastAPI is None or router is None:  # pragma: no cover
         raise RuntimeError("FastAPI is required to create the dashboard API")
     app = FastAPI(title="Microsoft 365 dashboard API", docs_url=None, redoc_url=None)
-    app.include_router(router)
+    dependency = _deny_standalone_management if authorize_management is None else authorize_management
+    app.include_router(router, dependencies=[Depends(dependency)])
     return app
 
 

@@ -906,12 +906,12 @@ def test_oversized_base64_is_refused_before_decoding(monkeypatch):
     from microsoft365.validation import MAX_UPLOAD_DECODED_BYTES, MAX_UPLOAD_ENCODED_CHARS, check
 
     # The encoded ceiling is exactly the encoded size of a maximum payload, so the two bounds
-    # cannot drift apart, and the product ceiling is the resumable-session bound.
+    # cannot drift apart, and the product ceiling is the local inline budget.
     assert MAX_UPLOAD_ENCODED_CHARS == 4 * ((MAX_UPLOAD_DECODED_BYTES + 2) // 3)
-    assert MAX_UPLOAD_DECODED_BYTES == 250 * 1024 * 1024 * 1024
+    assert MAX_UPLOAD_DECODED_BYTES == 32 * 1024 * 1024
 
     # The exact-decode gate keeps a bounded allocation in the test while the declared ceiling
-    # remains the session bound; both are pinned so neither drifts silently.
+    # remains the inline bound; both are pinned so neither drifts silently.
     SMALL_DECODED = 2048
     monkeypatch.setattr(validation, "BASE64_EXACT_DECODE_BYTES", SMALL_DECODED * 2)
 
