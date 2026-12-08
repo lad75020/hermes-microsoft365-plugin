@@ -33,7 +33,7 @@ Each service has its own tool, named `microsoft365_<service>`. The `action` sele
 
 ### 1. Check the host and choose a profile
 
-- This checkout declares **Hermes `>=0.21.3,<0.24`** and **Python `>=3.11,<3.15`**. Check the Python used by Hermes, not just the one on your shell `PATH`, with `hermes --version`.
+- This checkout requires **Hermes `>=0.21.3`** (no upper version limit) and **Python `>=3.11,<3.15`**. Check the Python used by Hermes, not just the one on your shell `PATH`, with `hermes --version`.
 - Use the Hermes profile that should own the integration. On a shared host, prefer a dedicated profile and an app registration scoped by your tenant administrator. You need outbound access to Microsoft sign-in and Graph; file transfers also use Microsoft-provided storage endpoints.
 - Use a Microsoft 365 work or school tenant and an authorized operator who can arrange the required Entra consent. Start with a known test mailbox, site, or drive. If another plugin already provides `microsoft365_*` tools in the same profile, resolve that collision first rather than running two providers under the same names.
 

@@ -69,15 +69,19 @@ def test_manifest_is_standalone_complete_and_secret_safe():
     assert manifest["python_dependencies"][0] == "msgraph-sdk==1.64.0"
 
 
-def test_manifest_accepts_hermes_0236_and_keeps_version_bounds():
+def test_manifest_declares_only_a_minimum_hermes_version():
     manifest = yaml.safe_load(Path("microsoft365/plugin.yaml").read_text(encoding="utf-8"))
     supported = SpecifierSet(manifest["requires_hermes"])
 
+    assert supported == SpecifierSet(">=0.21.3")
     assert Version("0.21.3") in supported
     assert Version("0.23.6") in supported
     assert Version("0.23.6+2093.gaebf6b4.dirty") in supported
     assert Version("0.21.2") not in supported
-    assert Version("0.24.0") not in supported
+    assert Version("0.24.0") in supported
+    assert Version("1.0.0") in supported
+    assert Version("1.0.0+440.g1358a8b") in supported
+    assert Version("2.0.0") in supported
 
 
 def test_package_accepts_the_host_python_314():

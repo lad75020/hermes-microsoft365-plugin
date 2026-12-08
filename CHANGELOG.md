@@ -6,7 +6,7 @@ All notable changes to this project are documented here.
 
 ### Compatibility
 
-- Allow Hermes 0.23.6 (including local builds) and Python 3.14. Hermes 0.24 and Python 3.15 remain outside the declared range.
+- Remove the Hermes upper version limit while retaining the `0.21.3` minimum. Python 3.14 remains supported; Python 3.15 is outside the declared range.
 
 ### Security
 
