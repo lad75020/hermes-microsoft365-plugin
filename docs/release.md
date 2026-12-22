@@ -1,54 +1,27 @@
-# Release procedure
+# Release Checks
 
-This repository prepares reproducible release evidence. The current `0.1.0a1`
-pre-release is eligible for a maintainer-reviewed tag and SHA-pinned catalog proposal;
-that proposal remains non-official until upstream admission. This workflow does not
-sign artifacts or generate a GitHub artifact attestation.
+This repository builds evidence artifacts, not automatic publications. The identity and Python compatibility range are in [pyproject.toml](../pyproject.toml); match the version and dependencies in [plugin.yaml](../microsoft365/plugin.yaml) before a release. Record the exact source commit and host contract tested.
 
-## Before a release candidate
+## Local checks
 
-1. Confirm the capability registry and manifest describe only the verified surface.
-2. Run the full local gates from `CONTRIBUTING.md`.
-3. Review `CHANGELOG.md` and set the intended version in both `pyproject.toml` and
-   `microsoft365/plugin.yaml`.
-4. Regenerate `uv.lock` only when dependency changes are intentional and review the
-   resulting lockfile diff.
-5. Confirm the working tree is clean except for the reviewed release commit.
-
-## Build and verify locally
-
-From the repository root:
+Use the [developer test environment](developer-guide.md), then run:
 
 ```bash
-rm -rf /tmp/hermes-m365-build-a /tmp/hermes-m365-build-b dist
-python -m pip wheel . --no-deps --no-cache-dir --wheel-dir /tmp/hermes-m365-build-a
-python -m pip wheel . --no-deps --no-cache-dir --wheel-dir /tmp/hermes-m365-build-b
-sha256sum /tmp/hermes-m365-build-a/*.whl /tmp/hermes-m365-build-b/*.whl
-python scripts/release_smoke.py /tmp/hermes-m365-build-a/*.whl
-python scripts/generate_sbom.py --output /tmp/hermes-m365-sbom.json
+uv lock --check
+python -m compileall -q microsoft365
+python -m hermes_cli.plugin_validate microsoft365
+hermes plugins doctor microsoft365 --ci
+uv build --wheel --out-dir dist
+python scripts/release_smoke.py dist/*.whl
+python scripts/generate_sbom.py --output dist/hermes-microsoft365-plugin.cdx.json
 ```
 
-The two wheel hashes must match. The smoke test installs the wheel into a fresh
-virtual environment, then checks import, distribution
-metadata, and manifest/package version agreement. The SBOM is deterministic for a
-given `uv.lock` and contains the locked Python components and their recorded SHA-256
-artifact hashes.
+Start with a clean output directory so the wheel glob identifies just the new artifact. The smoke script creates an isolated environment, installs the wheel and checks its metadata and import/registration entry point. It does not install the plugin in a live Hermes profile or contact Graph.
 
-## CI evidence workflow
+## CI and release artifacts
 
-Run **Actions → Release artifacts → Run workflow** on the reviewed commit. The
-workflow builds the wheel twice, compares hashes, runs the isolated install smoke
-test, emits the lockfile-derived CycloneDX JSON, writes `SHA256SUMS`, and uploads
-these files as a short-lived workflow artifact. Download and retain that evidence
-with the release review if policy requires it.
+- [CI](../.github/workflows/ci.yml) tests the supported Python minors against pinned Hermes revisions, enforces coverage, validates manifests, builds a wheel, runs isolated install smoke and audits a clean wheel environment. It also checks for secrets in tracked files and checks diff hygiene. `ci-gate` aggregates the test matrix.
+- [Release artifacts](../.github/workflows/release-artifacts.yml) is manually dispatched. It builds the wheel twice and compares the SHA-256 digests, runs the install smoke, generates a lockfile-derived CycloneDX SBOM and adds `SHA256SUMS`. The workflow uploads these as temporary GitHub Actions evidence, not to PyPI or a GitHub Release.
+- Record separate evidence for the lock, clean-wheel dependency tree, and deployed host. They are different dependency environments. Identify tested hosts and any live workload checks; do not promote offline evidence to tenant verification.
 
-The workflow's artifact upload is not a publication step. No credentials, tenant
-configuration, Microsoft Graph calls, signing keys, or provenance attestations are
-used. A future signing/attestation change must add an explicit trust policy and
-verification instructions rather than implying provenance from this workflow.
-
-## Catalog hand-off
-
-Only after capability truth, host compatibility, tenant verification requirements,
-and catalog review are complete may a maintainer create a version tag or submit a
-SHA-pinned catalog entry. Those actions are intentionally outside this change.
+See the [review policy](review-policy.md) and [rollback runbook](runbooks/rollback.md).

@@ -17,7 +17,7 @@ MANIFEST_RE = re.compile(r"^version:\s*(?P<version>[^\s#]+)", re.MULTILINE)
 TRAIN = {
     "msgraph-sdk": "1.64.0",
     "msgraph-core": "1.5.1",
-    "azure-identity": "1.26.0",
+    "azure-identity": "1.27.1",
     "microsoft-kiota-abstractions": "1.14.2",
     "microsoft-kiota-authentication-azure": "1.12.3",
     "microsoft-kiota-http": "1.14.2",

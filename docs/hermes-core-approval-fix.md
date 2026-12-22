@@ -1,50 +1,11 @@
-# Hermes core approval fix
+# Hermes Write Approval Boundary
 
-Este documento descreve um **endurecimento recomendado** do host, não um pré-requisito das
-escritas deste plugin. As escritas foram promovidas por decisão de produto: cada chamada recebe
-uma decisão de aprovação do host antes do dispatch, o payload final é revalidado contra o
-contrato da operação e a executabilidade é reavaliada no modo configurado.
+The plugin contributes a `pre_tool_call` hook. For a selected, executable and valid write it returns an explicit approval directive naming the action. Invalid calls are refused before credential creation. At dispatch, the plugin rechecks the final arguments using the same operation contract. This guards validation but is not a substitute for the host verifying its own approval decision.
 
-O que o host ainda precisa garantir, e que o plugin sozinho não consegue: a aprovação precisa
-continuar valendo depois que todo middleware terminar de modificar os argumentos. Caso
-contrário, um hook pode aprovar um payload e o executor receber outro — e um payload final
-*completo e válido* de outra operação será despachado como aquela operação.
+## Before enabling writes
 
-O patch [`hermes-core-approval-final-args.patch`](hermes-core-approval-final-args.patch)
-implementa essa garantia no Hermes core:
+1. Use a reviewed Hermes build and a user-facing approval path. Confirm that the host displays the intended operation, resource and fields, and binds approval to the final invocation.
+2. Do not rely on an approval for an earlier payload when a hook or workflow subsequently changes the operation, target, or values. Require a fresh decision for changed arguments.
+3. Keep the profile read-only if the host cannot establish this property. Do not deploy a historical core patch based solely on a plugin version or a passing offline test. This guide supplies no core patch.
 
-- revalida a decisão quando argumentos são modificados;
-- não reaplica modifiers durante a revalidação;
-- bloqueia se os argumentos finais não receberem uma aprovação válida;
-- revalida novamente quando `tool execution middleware` altera o payload;
-- registra teste adversarial para alteração pós-aprovação.
-
-## Aplicação
-
-O patch deve ser aplicado no checkout do Hermes Agent, não neste repositório:
-
-```bash
-git am docs/hermes-core-approval-final-args.patch
-```
-
-Depois, execute a suíte do Hermes e instale esse plugin no mesmo ambiente. O commit de
-referência no checkout usado para produzir o patch é:
-
-```text
-97104da814a fix(approval): bind write approval to final tool arguments
-```
-
-## Limite atual
-
-Aplicar o patch não é evidência de tenant. O que continua faltando, e não é suprido por nenhum
-teste offline:
-
-1. consentimento administrativo no tenant;
-2. execução remota autorizada conforme o runbook
-   [`tenant-smoke.md`](runbooks/tenant-smoke.md) — nenhuma escrita foi executada contra um
-   tenant até hoje;
-3. para `outlook.send` e `teams.send_messages`, que são irreversíveis, um smoke test autorizado
-   antes de qualquer uso em produção.
-
-Recomendação de rollout: habilite primeiro as capabilities reversíveis (`outlook.create_draft`,
-`calendar.create_events`, uploads com `conflict_behavior: fail`) e só depois as de envio.
+`tests/test_wp12_adversarial.py` records the plugin's side of the contract; passing it does not prove every Hermes build's ordering or binding. Report host-side defects privately using the [security policy](../SECURITY.md).

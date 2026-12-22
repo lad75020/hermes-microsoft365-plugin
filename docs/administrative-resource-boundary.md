@@ -1,11 +1,15 @@
-# Administrative resource boundary
+# Administrative Resource Boundary
 
-The current product decision is **single-user binding** when `settings.user_id` is configured. For every operation whose registry metadata requires `user_id`, a call carrying a different user is rejected before argument dispatch, secret lookup, credential creation, or Graph client construction. The rejection is deliberately value-free: tenant, client, and user identifiers are never returned by preflight or boundary errors.
+The plugin is a bounded Microsoft Graph client running inside Hermes. It cannot grant permissions, create Entra identities, or enforce tenant-wide isolation for a credential that is broad outside Hermes.
 
-This plugin does not infer tenant-wide access from application permissions. Planner operations are the explicit exception to the *user identifier requirement* because their endpoint metadata does not require `user_id`; that does not grant tenant-wide authorization, consent, or execution.
+## User and workload scope
 
-**The Teams one-to-one chat reads are the second exception, and a broader one.** `teams.read_chat_messages` addresses a `chat_id`, which the registry does not tie to the configured `user_id`, so in application mode — with `Chat.Read.All` granted to the app — the operation can read the messages of any chat in the tenant. `teams.list_chats` requires `user_id` and *is* bounded. This is a deliberate scope decision, not an oversight: either keep the Teams capability disabled, run in delegated mode (where the token's own scopes bound what is readable), or accept tenant-wide chat read access. The smoke runbook's evidence rule applies to any such test.
+- A declared `user_id` is checked against the configured profile's user for user-scoped operations in both modes. It does not grant application access or allow delegated impersonation.
+- Other actions address the specified site, list, drive, team, channel, chat, plan, bucket, or task. The plugin does not convert an operation allow-list into per-resource tenant grants. Use Entra/Graph workload policy and a suitable account to narrow actual access.
+- SharePoint list and column administration is limited to declared operations. Column metadata updates are not general schema migration. Planner work is limited to existing plan/bucket/task resources; the plugin is not a plan or group provisioning API.
 
-Write operations are executable in the modes their permission record supports, and every write call is approved by the host before dispatch. The user boundary is an authorization check, not an executability switch: it is applied to every operation whose metadata requires `user_id`, whatever mode is configured.
+## Dashboard management
 
-Preflight derives `tenant_id`, `client_id`, and `user_id` requirements from selected operation metadata. Application mode checks the scoped application secret; delegated mode uses Azure Identity device-code OAuth and never reads the application secret. The delegated token cache is OS-protected and unencrypted fallback is refused. Write operations remain subject to the normal approval boundary.
+The dashboard manifest exposes a FastAPI router for the host to mount. It relies on host management/profile authorization. The standalone app denies non-read methods by default and is not a public management service. A deployment that embeds the router must enforce its own management boundary. In Desktop, identity is edited via the host settings operation; capabilities save is a separate dashboard management action. The directory check only reads Entra app-role assignments and never changes grants.
+
+See [Configuration](configuration-guide.md), [Approval boundary](hermes-core-approval-fix.md), and [Security policy](../SECURITY.md).

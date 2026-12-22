@@ -1,5 +1,8 @@
 # Changelog
 
+This file records historical changes. For current behavior and host compatibility,
+see the [documentation index](README.md#documentation).
+
 All notable changes to this project are documented here.
 
 ## [Unreleased]
@@ -114,8 +117,8 @@ All notable changes to this project are documented here.
   the host for an approval decision on every write, the dispatch path re-validates the final
   arguments with the operation's contract and re-evaluates executability against the configured
   mode, and every confirmed write reports what it could and could not check. Binding an approval
-  to the final arguments after modifier hooks is a host responsibility; the patch in
-  `docs/hermes-core-approval-final-args.patch` is the recommended hardening, not a prerequisite.
+  to the final arguments after modifier hooks is a host responsibility. See the
+  [current host approval guidance](docs/hermes-core-approval-fix.md).
 - `teams.read_chat_messages` is tenant-wide in application mode: `chat_id` is not bounded by the
   configured `user_id`, so `Chat.Read.All` lets an enabled installation read any chat in the
   tenant. This is documented as an explicit scope decision rather than a user-bounded read.

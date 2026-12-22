@@ -1,56 +1,15 @@
-# Graph response status triage
+# Microsoft Graph Error Triage
 
-This runbook handles sanitized HTTP status metadata only. Do not log or attach tokens, headers, identifiers, URLs with IDs, or request/response bodies. The plugin is Alpha-only; these steps do not imply Graph behavior has been verified in a tenant.
+Record the exact operation, authentication mode, sanitized category, HTTP status or safe correlation ID if available, and whether a write might have left the host. Do not collect authorization headers, raw SDK exceptions, tenant data, file contents, or preauthenticated URLs. Avoid raw response dumps, even for public issue reproduction.
 
-## Common first steps
+| Category | Check |
+| --- | --- |
+| `configuration_error`, `validation_error` | Use local preflight and the action schema. Check the configured user boundary, required selectors, field names, and value types. |
+| `authentication_required`, `token_refresh_failed` | Verify exact identity and mode. Rotate an expired app secret via the approved store, or repeat authorized delegated sign-in. |
+| `consent_required`, `permission_denied` | Review the Graph resource, permission type, and effective workload restriction in the [consent runbook](consent.md). |
+| `not_found` | The object may not exist or may not be visible under this identity. Confirm exact IDs through an authorized read. |
+| `conflict`, `precondition_failed` | Confirm current object state and intended conflict policy or ETag. Do not replace an existing object to make a smoke test pass. |
+| `throttled`, `transport_error`, `service_error` | Respect retry advice for safe reads. If a mutation might have been sent, independently verify before trying again. |
+| `unsupported_auth_mode`, `operation_not_implemented` | Compare selected vs executable in preflight. Do not assume that a consent change can make a withheld mode runnable. |
 
-1. Record plugin version/commit, operation name, authentication mode, UTC timestamp, and status code.
-2. Retry only when the status-specific section permits it; use a bounded attempt count and backoff.
-3. Preserve the original sanitized status if a retry changes the outcome.
-4. Stop for unexpected writes, data exposure, or repeated failures and use [incident response](incident-response.md).
-
-## 401 Unauthorized
-
-**Likely causes:** expired/missing token, wrong audience, invalid client credentials, or authentication mode mismatch.
-
-**Action:** stop retries; refresh credentials through Hermes secret handling and re-run a minimal synthetic read after confirming consent. Never request or paste a token. If the failure persists, treat tenant authentication as unverified and escalate with sanitized metadata.
-
-## 403 Forbidden
-
-**Likely causes:** missing admin consent, insufficient application role, tenant policy, or delegated/application mismatch.
-
-**Action:** do not retry repeatedly and do not broaden permissions automatically. Compare the operation with endpoint-specific permission evidence, obtain tenant-owner approval, and follow [consent](consent.md). Keep the operation blocked until permissions are verified.
-
-## 404 Not Found
-
-**Likely causes:** wrong resource scope, stale/invalid synthetic identifier, unsupported endpoint, or tenant visibility rules.
-
-**Action:** verify only placeholder identifiers and required container relationships. Do not disclose or paste the missing resource identifier. Retry only after correcting the sanitized input; otherwise report not found without inferring that the tenant or resource exists.
-
-## 409 Conflict
-
-**Likely causes:** resource state conflict, duplicate creation, or concurrent update.
-
-**Action:** do not blindly retry writes. Re-read a synthetic resource when authorized, resolve the conflict according to the operation contract, and require host approval. If the operation is not executable in the configured authentication mode, stop: the mode's permission record is what withholds it.
-
-## 412 Precondition Failed
-
-**Likely causes:** missing or stale `If-Match` ETag/precondition.
-
-**Action:** do not remove the precondition to force a write. Re-read the synthetic resource, obtain a fresh ETag through the approved path, and retry once only if the contract requires it. A write that reports `reconciliation.mismatched` is an incident: do not retry it to "fix" the verdict.
-
-## 429 Too Many Requests
-
-**Likely causes:** Graph throttling or tenant rate policy.
-
-**Action:** honor `Retry-After` when available without recording its surrounding response; otherwise use bounded exponential backoff with jitter. Cap attempts, stop on continued throttling, and avoid parallel retries. Do not claim throttling support as tenant-verified based on this runbook.
-
-## 5xx (500, 502, 503, 504)
-
-**Likely causes:** transient service or gateway failure, tenant service health, or an unverified endpoint path.
-
-**Action:** retry idempotent reads only with bounded backoff. Do not automatically retry writes. If failures persist, stop and check the approved Microsoft 365 service-health channel without copying tenant data here; escalate with sanitized metadata.
-
-## Closure
-
-Record the outcome as resolved, blocked, or unverified. Never close an issue by deleting evidence or by asserting tenant support from an offline test.
+`outcome_unknown` is uncertainty about remote effects, not a separate Graph error category. `confirmed`, `mismatched`, `unverified` and `skipped` refer to reconciliation where the operation reports it. Bounded automatic retries for safe reads do not mean the same protection applies to writes. Upload-session recovery checks server state before resuming eligible fragments; it is not permission to replay the whole upload.

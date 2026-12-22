@@ -1,26 +1,8 @@
 # Contributing
 
-This plugin is pre-release. Changes must preserve every operation in `microsoft365.contract.OPERATIONS`; removing or renaming an operation requires explicit product authorization.
+Start with the [developer guide](docs/developer-guide.md) for the isolated test environment and [release checks](docs/release.md) for host and package validation. Read the [review policy](docs/review-policy.md) before submitting.
 
-## Local checks
-
-```bash
-python -m pytest -q
-python -m compileall -q microsoft365
-python -m hermes_cli.plugin_validate microsoft365
-hermes plugins doctor microsoft365 --ci
-detect-secrets scan > secret-scan.json
-python -c 'import json; data=json.load(open("secret-scan.json")); assert not data["results"], data["results"]'
-```
-
-Use test-driven development for runtime behavior: add a focused failing test, confirm the expected failure, implement the smallest fix, and run the full suite. SDK contract tests must use real generated `msgraph-sdk==1.64.0` builders/models and Kiota request information. Do not replace generated builder chains with permissive `__getattr__` fakes.
-
-Do not use real credentials, tenant data, or Graph network calls in unit tests. Never commit `.env`, tokens, secrets, tenant responses, or generated evidence that claims remote verification.
-
-Use focused conventional commits (`test:`, `feat:`, `fix:`, `docs:`, `chore:`).
-
-## Review and merge
-
-External pull requests require a green `ci-gate` check and maintainer (Code Owner)
-approval before merge; see `docs/review-policy.md` for the acceptance criteria and
-approval flow.
+- Keep public operations, argument contracts, exact SDK requests, and user documentation in sync. Removing or renaming an operation is an explicit product decision, not a refactor.
+- Reproduce runtime changes with focused tests first. Use real generated Graph SDK and Kiota builders/model serialization with controlled transport. Run the full suite against the host contract where possible.
+- Never use live credentials or tenant data in unit tests. Do not commit raw responses, private identifiers, or claims of remote verification without approved evidence.
+- Submit focused changes and include the exact checks exercised. Separate local, CI, and tenant observations. Use focused conventional commits such as `docs:`, `test:`, or `fix:`.

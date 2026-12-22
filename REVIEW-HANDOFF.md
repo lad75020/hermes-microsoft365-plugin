@@ -1,5 +1,9 @@
 # Review Handoff — hermes-microsoft365-plugin
 
+> Historical review snapshot (2026-12-05). Findings, versions, and test counts below
+> are not current status or deployment advice. Use the [current documentation](README.md#documentation)
+> and [evidence packet](docs/evidence.md) for the checked-out implementation.
+
 **Date:** 2026-12-05 · **Reviewer:** Hermes (default profile, desktop session) · **Status:** review complete, **no code edits made**
 **Purpose:** self-contained handoff so a fresh session can pick up the fixes without re-deriving the review. All evidence below was produced by real commands/reads on this checkout; scratch artifacts may be pruned (24 h idle), so the load-bearing evidence is embedded inline.
 
